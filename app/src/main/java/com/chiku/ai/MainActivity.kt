@@ -37,37 +37,30 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
 
     private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-
     private lateinit var overlayStatusText: TextView
     private lateinit var micStatusText: TextView
     private lateinit var accessStatusText: TextView
     private lateinit var testReplyText: TextView
-
     private val reqCodeMic = 101
     private val reqCodeNotif = 102
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         val prefs = getSharedPreferences(ChikuBrain.PREFS_NAME, Context.MODE_PRIVATE)
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#080D1A"))
             isFillViewport = true
         }
-
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(20), dp(36), dp(20), dp(36))
         }
 
-        // Avatar Preview Header
         val avatarPreview = ImageView(this).apply {
             try {
-                assets.open("chiku_avatar.png").use { input ->
-                    setImageBitmap(BitmapFactory.decodeStream(input))
-                }
+                assets.open("chiku_avatar.png").use { setImageBitmap(BitmapFactory.decodeStream(it)) }
             } catch (e: Exception) {
                 setImageResource(android.R.drawable.sym_def_app_icon)
             }
@@ -98,11 +91,12 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(18) })
 
-        // Card 1: Start / Stop Controls
+        // Card 1: Start / Stop & Permissions
         val controlCard = createCard()
-        val btnStart = createStyledButton("Start Chiku AI", "#0284C7") {
-            checkPermissionsAndStart()
-        }
+        overlayStatusText = createStatusLine()
+        micStatusText = createStatusLine()
+        accessStatusText = createStatusLine()
+        val btnStart = createStyledButton("Start Chiku AI", "#0284C7") { checkPermissionsAndStart() }
         val btnStop = createStyledButton("Stop Chiku AI", "#334155") {
             stopService(Intent(this, ChikuOverlayService::class.java))
             Toast.makeText(this, "Chiku AI Stopped", Toast.LENGTH_SHORT).show()
@@ -114,23 +108,17 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Settings open nahi hui", Toast.LENGTH_SHORT).show()
             }
         }
-
-        overlayStatusText = createStatusLine()
-        micStatusText = createStatusLine()
-        accessStatusText = createStatusLine()
-
         controlCard.addView(overlayStatusText)
         controlCard.addView(micStatusText)
         controlCard.addView(accessStatusText)
-        controlCard.addView(btnStart, fullWidthButtonParams(topMargin = dp(10)))
-        controlCard.addView(btnStop, fullWidthButtonParams(topMargin = dp(8)))
-        controlCard.addView(btnAccess, fullWidthButtonParams(topMargin = dp(8)))
+        controlCard.addView(btnStart, fullWidthButtonParams(dp(10)))
+        controlCard.addView(btnStop, fullWidthButtonParams(dp(8)))
+        controlCard.addView(btnAccess, fullWidthButtonParams(dp(8)))
         root.addView(controlCard, cardParams())
 
         // Card 2: In-App Instant Test Chat
         val chatCard = createCard()
         chatCard.addView(createSectionHeader("Instant Test Chat (Yahin Try Karo)"))
-
         val testInput = EditText(this).apply {
             hint = "Example: Hello, time kya hua, 25 + 40, Taj Mahal kya hai"
             setHintTextColor(Color.parseColor("#64748B"))
@@ -139,7 +127,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = createInputBackground()
         }
-
         testReplyText = TextView(this).apply {
             text = "Chiku ka jawab yahan dikhega..."
             setTextColor(Color.parseColor("#BAE6FD"))
@@ -151,7 +138,6 @@ class MainActivity : AppCompatActivity() {
                 setColor(Color.parseColor("#0B1528"))
             }
         }
-
         val btnTestSend = createStyledButton("Ask Chiku", "#0EA5E9") {
             val query = testInput.text.toString().trim()
             if (query.isEmpty()) return@createStyledButton
@@ -161,18 +147,15 @@ class MainActivity : AppCompatActivity() {
                 testReplyText.text = "Chiku: $reply"
             }
         }
-
-        chatCard.addView(testInput, fullWidthButtonParams(topMargin = dp(8)))
-        chatCard.addView(btnTestSend, fullWidthButtonParams(topMargin = dp(8)))
-        chatCard.addView(testReplyText, fullWidthButtonParams(topMargin = dp(8)))
+        chatCard.addView(testInput, fullWidthButtonParams(dp(8)))
+        chatCard.addView(btnTestSend, fullWidthButtonParams(dp(8)))
+        chatCard.addView(testReplyText, fullWidthButtonParams(dp(8)))
         root.addView(chatCard, cardParams())
 
-        // Card 3: Voice Language Preference
+        // Card 3: Voice Language
         val langCard = createCard()
         langCard.addView(createSectionHeader("Voice Recognition Language"))
-        val radioGroup = RadioGroup(this).apply {
-            orientation = RadioGroup.HORIZONTAL
-        }
+        val radioGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
         val currentLang = prefs.getString(ChikuBrain.KEY_VOICE_LANG, "en-IN") ?: "en-IN"
         val rbHinglish = RadioButton(this).apply {
             id = View.generateViewId()
@@ -192,10 +175,10 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putString(ChikuBrain.KEY_VOICE_LANG, selected).apply()
             Toast.makeText(this, "Voice language updated!", Toast.LENGTH_SHORT).show()
         }
-        langCard.addView(radioGroup, fullWidthButtonParams(topMargin = dp(6)))
+        langCard.addView(radioGroup, fullWidthButtonParams(dp(6)))
         root.addView(langCard, cardParams())
 
-        // Card 4: Optional Gemini API Key for Full Genius AI
+        // Card 4: Optional Gemini API Key
         val keyCard = createCard()
         keyCard.addView(createSectionHeader("Optional: Gemini API Key (Full AI Chat)"))
         val keyHint = TextView(this).apply {
@@ -213,9 +196,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = createInputBackground()
         }
-        val keyBtnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
+        val keyBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val btnSaveKey = createStyledButton("Save Key", "#0891B2") {
             val k = keyInput.text.toString().trim()
             prefs.edit().putString(ChikuBrain.KEY_GEMINI_API, k).apply()
@@ -234,15 +215,13 @@ class MainActivity : AppCompatActivity() {
         }
         keyBtnRow.addView(btnSaveKey, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
         keyBtnRow.addView(btnClearKey, LinearLayout.LayoutParams(0, dp(42), 0.6f))
-
-        keyCard.addView(keyHint, fullWidthButtonParams(topMargin = dp(4)))
-        keyCard.addView(keyInput, fullWidthButtonParams(topMargin = dp(8)))
-        keyCard.addView(keyBtnRow, fullWidthButtonParams(topMargin = dp(8)))
+        keyCard.addView(keyHint, fullWidthButtonParams(dp(4)))
+        keyCard.addView(keyInput, fullWidthButtonParams(dp(8)))
+        keyCard.addView(keyBtnRow, fullWidthButtonParams(dp(8)))
         root.addView(keyCard, cardParams())
 
         scroll.addView(root)
         setContentView(scroll)
-
         updatePermissionStatuses()
     }
 
@@ -259,8 +238,123 @@ class MainActivity : AppCompatActivity() {
 
         overlayStatusText.text = if (hasOverlay) "● Overlay Permission: ON" else "○ Overlay Permission: OFF"
         overlayStatusText.setTextColor(Color.parseColor(if (hasOverlay) "#34D399" else "#FB7185"))
-
         micStatusText.text = if (hasMic) "● Microphone Permission: ON" else "○ Microphone Permission: OFF"
         micStatusText.setTextColor(Color.parseColor(if (hasMic) "#34D399" else "#FB7185"))
+        accessStatusText.text = if (hasAccess) "● Accessibility Control: ON" else "○ Accessibility Control: OFF (Optional)"
+        accessStatusText.setTextColor(Color.parseColor(if (hasAccess) "#34D399" else "#FBBF24"))
+    }
 
-        accessStatusText.text =
+    private fun isAccessibilityEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+        return enabled.contains(packageName) &&
+            enabled.contains(ChikuAccessibilityService::class.java.simpleName)
+    }
+
+    private fun checkPermissionsAndStart() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            Toast.makeText(this, "Allow 'Display over other apps' first!", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), reqCodeMic)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), reqCodeNotif)
+        }
+        startChikuService()
+    }
+
+    private fun startChikuService() {
+        val serviceIntent = Intent(this, ChikuOverlayService::class.java)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+            Toast.makeText(this, "Chiku AI Started! Tap Chiku on screen.", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Start failed: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        updatePermissionStatuses()
+        if (requestCode == reqCodeMic && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            startChikuService()
+        }
+    }
+
+    private fun createCard() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(18).toFloat()
+            setColor(Color.parseColor("#111B30"))
+            setStroke(dp(1), Color.parseColor("#3338BDF8"))
+        }
+    }
+
+    private fun cardParams() = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT
+    ).apply { bottomMargin = dp(14) }
+
+    private fun createSectionHeader(text: String) = TextView(this).apply {
+        this.text = text
+        setTextColor(Color.parseColor("#E0F2FE"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun createStatusLine() = TextView(this).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setPadding(0, dp(2), 0, dp(2))
+    }
+
+    private fun createInputBackground() = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(12).toFloat()
+        setColor(Color.parseColor("#0B1528"))
+        setStroke(dp(1), Color.parseColor("#5538BDF8"))
+    }
+
+    private fun createStyledButton(label: String, colorHex: String, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        backgroundTintList = null
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(14).toFloat()
+            setColor(Color.parseColor(colorHex))
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun fullWidthButtonParams(topMargin: Int) = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT
+    ).apply { this.topMargin = topMargin }
+
+    private fun dp(value: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        value.toFloat(),
+        resources.displayMetrics
+    ).toInt()
+
+    override fun onDestroy() {
+        activityScope.cancel()
+        super.onDestroy()
+    }
+}
