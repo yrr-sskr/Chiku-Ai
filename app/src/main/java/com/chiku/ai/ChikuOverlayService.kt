@@ -100,12 +100,12 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
     private var triedGoogleTts = false
     private var currentTtsLocaleTag = ""
     private var pendingSpeechText: String? = null
-    private var lastSpokenReply: String = "Hello Boss! Main Chiku hoon, ab main bol bhi sakti hoon aur lagatar sun bhi rahi hoon!"
+    private var lastSpokenReply: String =
+        "Hello Boss! Main Chiku hoon, ab main bol bhi sakti hoon aur lagatar sun bhi rahi hoon!"
 
     private var lastRmsUpdateMs = 0L
     private var liveMicStartTriggered = false
 
-    // Runnables
     private val restartListeningRunnable = Runnable {
         if (!isServiceDestroyed && continuousMicEnabled && !isSpeaking && !isProcessingQuery && !isChatOpen) {
             startListeningInternal()
@@ -115,7 +115,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
     private val listeningWatchdogRunnable = Runnable {
         if (!isServiceDestroyed && continuousMicEnabled && !isSpeaking && !isProcessingQuery && !isChatOpen) {
             stopRecognizerOnly()
-            scheduleRestartListening(350L)
+            scheduleRestartListening(450L)
         }
     }
 
@@ -129,7 +129,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         override fun run() {
             if (isServiceDestroyed || !isSpeaking) return
 
-            // If user added chiku_avatar_talk.png, swap closed/open mouth frames for real lip-sync!
+            // If chiku_avatar_talk.png exists in assets, alternate frames for real lip-sync!
             val openBmp = talkBitmap
             val closedBmp = idleBitmap
             if (openBmp != null && closedBmp != null) {
@@ -137,8 +137,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                 avatarView.setImageBitmap(if (isMouthOpen) openBmp else closedBmp)
             }
 
-            // Animate talking equalizer wave bars
-            updateWaveBars(speaking = true, rmsNormalized = 0.7f)
+            updateWaveBars(speaking = true, rmsNormalized = 0.72f)
             mainHandler.postDelayed(this, Random.nextLong(115L, 175L))
         }
     }
@@ -147,7 +146,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         if (!isServiceDestroyed && !liveMicStartTriggered) {
             liveMicStartTriggered = true
             if (continuousMicEnabled && !isSpeaking && !isProcessingQuery && !isChatOpen) {
-                scheduleRestartListening(200L)
+                scheduleRestartListening(250L)
             }
         }
     }
@@ -159,19 +158,18 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
 
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         loadAvatarBitmaps()
-        initTts(useGoogleEngine = false)
 
+        // Build UI BEFORE initializing TTS so callbacks can always access views safely
         buildOverlayUI()
         attachDragAndTapListener()
         startIdleAnimations()
+        initTts(useGoogleEngine = false)
 
-        // Greet user aloud and then automatically enter Always-On Live Listening mode
         mainHandler.postDelayed({
             val greeting = "Hello Boss! Chiku ready hai, ab main live sun rahi hoon."
             lastSpokenReply = greeting
             showBubble(greeting, Color.parseColor("#38BDF8"))
             speakOut(greeting)
-            // Fallback in case device TTS engine is slow/broken so mic still starts automatically
             mainHandler.postDelayed(greetingFallbackRunnable, 3500L)
         }, 400L)
     }
@@ -180,7 +178,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         return START_STICKY
     }
 
-    /** Called by MainActivity's "Test Voice" button to check TTS & talking animation live. */
     fun speakTest(message: String) {
         mainHandler.post {
             if (isServiceDestroyed) return@post
@@ -190,14 +187,13 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    /** Called when user switches Hindi / Hinglish voice language in MainActivity. */
     fun refreshVoiceLanguage() {
         mainHandler.post {
             if (isServiceDestroyed) return@post
             currentTtsLocaleTag = ""
             if (isListening) {
                 stopRecognizerOnly()
-                scheduleRestartListening(250L)
+                scheduleRestartListening(300L)
             }
         }
     }
@@ -211,7 +207,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             idleBitmap = null
         }
 
-        // Optional open-mouth sprite for true frame-by-frame anime lip-sync
+        // Optional open-mouth sprite for real frame-by-frame lip-sync
         try {
             assets.open("chiku_avatar_talk.png").use { input ->
                 talkBitmap = BitmapFactory.decodeStream(input)
@@ -247,7 +243,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
 
-        // 1. Speech Bubble (Tap bubble to replay Chiku's last spoken reply!)
+        // 1. Speech Bubble (Tap bubble to replay Chiku's last reply!)
         bubbleView = TextView(this).apply {
             text = "Chiku AI Live!"
             setTextColor(Color.parseColor("#F0F9FF"))
@@ -310,7 +306,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             ).apply { bottomMargin = dp(2) }
         )
 
-        // 3. Avatar Stage (Aura glow + Animated Peacock Avatar)
+        // 3. Avatar Stage (Aura Glow + Animated Avatar)
         avatarStage = FrameLayout(this)
 
         auraView = View(this).apply {
@@ -557,14 +553,13 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     MotionEvent.ACTION_UP -> {
                         if (!isDragging) {
                             v.performClick()
-                            // Quick tap = interrupt speaking & immediately start listening live
                             if (isSpeaking) {
                                 stopSpeakingOnly()
                             }
                             continuousMicEnabled = true
                             updateMicVisual()
                             if (!isListening && !isProcessingQuery) {
-                                scheduleRestartListening(120L)
+                                scheduleRestartListening(150L)
                             }
                         }
                         return true
@@ -575,7 +570,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         })
     }
 
-    /** Idle animation runs on avatarStage so talking bounce on avatarView never conflicts. */
     private fun startIdleAnimations() {
         val floatAnim = ObjectAnimator.ofFloat(avatarStage, "translationY", 0f, -dp(8).toFloat()).apply {
             duration = 2400L
@@ -658,11 +652,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             val lp = bar.layoutParams
             lp.height = h.coerceIn(minHeight, maxHeight)
             bar.layoutParams = lp
-            bar.background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(4).toFloat()
-                setColor(barColor)
-            }
+            (bar.background as? GradientDrawable)?.setColor(barColor)
         }
     }
 
@@ -781,7 +771,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                         override fun onBufferReceived(buffer: ByteArray?) {}
 
                         override fun onEndOfSpeech() {
-                            // Do NOT restart here — wait for onResults or onError to deliver text cleanly
+                            // Wait for onResults or onError before restarting
                             resetListeningWatchdog()
                         }
 
@@ -796,9 +786,9 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
 
                             val retryDelay = when (error) {
                                 SpeechRecognizer.ERROR_NO_MATCH,
-                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 250L
-                                SpeechRecognizer.ERROR_CLIENT -> 600L
-                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 950L
+                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 450L
+                                SpeechRecognizer.ERROR_CLIENT -> 650L
+                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1100L
                                 SpeechRecognizer.ERROR_AUDIO -> 1400L
                                 SpeechRecognizer.ERROR_SERVER -> 1500L
                                 SpeechRecognizer.ERROR_NETWORK,
@@ -830,7 +820,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                             if (!spoken.isNullOrEmpty()) {
                                 handleUserPrompt(spoken)
                             } else if (continuousMicEnabled) {
-                                scheduleRestartListening(280L)
+                                scheduleRestartListening(400L)
                             }
                         }
 
@@ -851,6 +841,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                 val voiceLang = getSharedPreferences(ChikuBrain.PREFS_NAME, Context.MODE_PRIVATE)
                     .getString(ChikuBrain.KEY_VOICE_LANG, "en-IN") ?: "en-IN"
 
+                // FIXED: All three silence/length extras end with _MILLIS
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, voiceLang)
@@ -858,8 +849,8 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MS, 1800L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MS, 1400L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
                 }
 
                 speechRecognizer?.startListening(intent)
@@ -886,7 +877,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {
         }
         speechRecognizer = null
-        if (!isSpeaking) {
+        if (!isSpeaking && ::waveContainer.isInitialized && ::auraView.isInitialized) {
             waveContainer.visibility = View.INVISIBLE
             auraView.alpha = 0.22f
         }
@@ -895,6 +886,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
 
     private fun updateMicVisual() {
         mainHandler.post {
+            if (!::micBtn.isInitialized) return@post
             when {
                 !continuousMicEnabled -> {
                     micBtn.text = "🎤 OFF"
@@ -944,6 +936,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
 
     private fun showBubble(text: String, borderColor: Int = Color.parseColor("#38BDF8")) {
         mainHandler.post {
+            if (!::bubbleView.isInitialized) return@post
             bubbleView.text = text
             bubbleView.background = createBubbleBackground(borderColor)
         }
@@ -971,7 +964,9 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                         if (!isServiceDestroyed) {
                             isSpeaking = true
                             updateMicVisual()
-                            bubbleView.background = createBubbleBackground(Color.parseColor("#22D3EE"))
+                            if (::bubbleView.isInitialized) {
+                                bubbleView.background = createBubbleBackground(Color.parseColor("#22D3EE"))
+                            }
                             startTalkingAnimation()
                         }
                     }
@@ -998,7 +993,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                 speakOut(queued)
             }
         } else if (!triedGoogleTts) {
-            // Fallback to Google Text-to-Speech engine on custom/debloated ROMs
             initTts(useGoogleEngine = true)
         } else {
             ttsReady = false
@@ -1014,10 +1008,15 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         val targetTag = if (wantHindi) "hi-IN" else "en-IN"
         if (currentTtsLocaleTag == targetTag) return
 
-        val preferred = if (wantHindi) Locale("hi", "IN") else Locale("en", "IN")
+        val preferred = if (wantHindi) {
+            Locale.Builder().setLanguage("hi").setRegion("IN").build()
+        } else {
+            Locale.Builder().setLanguage("en").setRegion("IN").build()
+        }
         val res = engine.setLanguage(preferred)
         if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-            val fallbackRes = engine.setLanguage(Locale("en", "US"))
+            val fallbackLocale = Locale.Builder().setLanguage("en").setRegion("US").build()
+            val fallbackRes = engine.setLanguage(fallbackLocale)
             if (fallbackRes == TextToSpeech.LANG_MISSING_DATA || fallbackRes == TextToSpeech.LANG_NOT_SUPPORTED) {
                 engine.language = Locale.getDefault()
             }
@@ -1042,7 +1041,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
 
         if (!ttsReady || tts == null) {
             pendingSpeechText = speechText
-            // Still animate talking briefly & resume mic after safety window if TTS stays unavailable
             isSpeaking = true
             updateMicVisual()
             startTalkingAnimation()
@@ -1095,11 +1093,13 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         mainHandler.removeCallbacks(speechWatchdogRunnable)
         isSpeaking = false
         stopTalkingAnimation()
-        bubbleView.background = createBubbleBackground(Color.parseColor("#38BDF8"))
+        if (::bubbleView.isInitialized) {
+            bubbleView.background = createBubbleBackground(Color.parseColor("#38BDF8"))
+        }
         updateMicVisual()
 
         if (continuousMicEnabled && !isProcessingQuery && !isChatOpen) {
-            scheduleRestartListening(380L)
+            scheduleRestartListening(420L)
         }
     }
 
