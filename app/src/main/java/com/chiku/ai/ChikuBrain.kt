@@ -8,9 +8,11 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.provider.MediaStore
 import android.provider.Settings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,15 +26,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/**
- * ChikuBrain processes voice and typed commands in Hindi, Hinglish, and English.
- * Priority pipeline:
- * 1) Instant offline phone actions (Apps, Torch, Volume, Time, Date, Battery, Call, Search, Navigation)
- * 2) Safe offline basic math calculator
- * 3) Optional Gemini API (gemini-3.5-flash-lite) when user provides a free AI Studio API key
- * 4) Smart offline Hinglish conversational brain (greetings, jokes, motivation, identity)
- * 5) Zero-key online knowledge lookup (DuckDuckGo Instant Answer + Wikipedia REST API)
- */
 object ChikuBrain {
 
     const val PREFS_NAME = "chiku_prefs"
@@ -42,146 +35,360 @@ object ChikuBrain {
     private const val GEMINI_MODEL = "gemini-3.5-flash-lite"
     private const val MAX_HISTORY_PAIRS = 4
     private const val USER_AGENT = "ChikuAI/1.0 (Android Assistant)"
+    private const val REBOOT_CONFIRM_WINDOW_MS = 30_000L
 
     private val historyLock = Any()
-    private val conversationHistory = mutableListOf<Pair<String, String>>() // (role, text)
+    private val conversationHistory = mutableListOf<Pair<String, String>>()
+    private val actionTagRegex = Regex("\\[ACTION:([A-Z_]+)(?:\\|([^\\]]*))?\\]")
 
-    /** Clears in-memory multi-turn conversation context. */
+    @Volatile
+    private var pendingRebootMode: String? = null
+
+    @Volatile
+    private var pendingRebootTime: Long = 0L
+
+    private data class ActionResult(val ok: Boolean, val message: String)
+    private data class GeminiResult(val text: String?, val authError: Boolean = false)
+
     fun clearHistory() {
         synchronized(historyLock) {
             conversationHistory.clear()
         }
     }
 
-    /** Main entry point called off the UI thread to compute Chiku's reply. */
     suspend fun processQuery(context: Context, rawInput: String): String = withContext(Dispatchers.IO) {
         val original = rawInput.trim()
         if (original.isEmpty()) {
             return@withContext "Kuch bolo ya type karo Boss, main sun rahi hoon!"
         }
 
-        // Remove common wake word prefixes so commands parse cleanly
         val cleaned = stripWakeWord(original)
         if (cleaned.isEmpty()) {
             return@withContext "Haan Boss, bolo! Kya help karu?"
         }
 
-        val lower = cleaned.lowercase(Locale.getDefault())
+        val normalizedLower = normalizeHindiKeywords(cleaned.lowercase(Locale.getDefault()))
 
-        // 1. Instant offline device commands (always fastest)
-        handleDeviceCommand(context, cleaned, lower)?.let { return@withContext it }
+        // 1. Instant offline + Root + Accessibility device commands
+        handleDeviceCommand(context, cleaned, normalizedLower)?.let { return@withContext it }
 
-        // 2. Quick offline math calculation
-        handleMathCommand(lower)?.let { return@withContext it }
+        // 2. Quick offline math calculator
+        handleMathCommand(normalizedLower)?.let { return@withContext it }
 
-        // 3. Optional full AI via user-provided Gemini API key
+        // 3. Screen reading request (Accessibility, auto-enabled via Root if available)
+        val wantsScreenRead = normalizedLower.contains("read screen") ||
+            normalizedLower.contains("screen padho") ||
+            normalizedLower.contains("screen par kya") ||
+            normalizedLower.contains("screen pe kya") ||
+            normalizedLower.contains("what is on my screen") ||
+            normalizedLower.contains("what's on screen")
+
         val apiKey = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_GEMINI_API, "")
             ?.trim()
             .orEmpty()
 
+        var screenSnapshot: String? = null
+        if (wantsScreenRead) {
+            val access = ChikuAccessibilityService.instance
+            if (access == null) {
+                if (ChikuRoot.isRootAvailable()) {
+                    ChikuRoot.enableAccessibilityOnly(context)
+                    return@withContext "Accessibility auto-ON kar diya Boss! 2 second baad phir poochho."
+                }
+                return@withContext "Screen padhne ke liye Accessibility ON karo Boss!"
+            }
+            val text = access.readScreenText()
+            if (text.isBlank()) return@withContext "Screen par abhi koi text nahi mila Boss!"
+            if (apiKey.isEmpty()) {
+                return@withContext shortenForBubble("Screen par yeh likha hai: $text")
+            }
+            screenSnapshot = text
+        }
+
+        // 4. Gemini AI with Hybrid Root + Accessibility Action Execution
         if (apiKey.isNotEmpty()) {
-            val geminiResult = askGemini(apiKey, cleaned)
+            val geminiResult = askGemini(apiKey, cleaned, screenSnapshot)
             if (geminiResult.text != null) {
-                return@withContext geminiResult.text
+                return@withContext processGeminiActions(context, geminiResult.text)
             }
             if (geminiResult.authError) {
-                val offline = handleOfflineChat(lower)
+                val offline = handleOfflineChat(normalizedLower)
                 return@withContext offline ?: "Boss, Gemini API Key invalid ya quota khatam lag raha hai. Settings mein key check kar lo!"
             }
         }
 
-        // 4. Smart offline conversational replies
-        handleOfflineChat(lower)?.let { return@withContext it }
+        // 5. Smart offline conversational replies
+        handleOfflineChat(normalizedLower)?.let { return@withContext it }
 
-        // 5. Free no-key online knowledge (DuckDuckGo + Wikipedia)
+        // 6. Zero-key web knowledge lookup (DuckDuckGo + Wikipedia)
         askDuckDuckGo(cleaned)?.let { return@withContext it }
         askWikipedia(cleaned, looksHindi(original))?.let { return@withContext it }
 
-        // 6. Helpful fallback so Chiku never stays silent
-        return@withContext "Boss, abhi mujhe iska exact jawab nahi mila! Internet ON rakho ya app mein free Gemini API Key save kar do—phir main sab kuch smartly bataungi."
+        return@withContext "Boss, abhi iska jawab nahi mila! Internet ON rakho ya Gemini Key save kar do—phir main phone control aur smart answers dono karungi."
     }
 
-    /** Strips wake words like "Hey Chiku" from the beginning of a sentence. */
     private fun stripWakeWord(text: String): String {
         val wakeRegex = Regex(
-            pattern = "^(hey|ok|okay|hi|hello|sun|suno|are|oye)?\\s*chiku[,!.\\s]*",
+            pattern = "^(hey|ok|okay|hi|hello|sun|suno|are|oye|हे|सुनो|अरे)?\\s*(chiku|चीकू|चिकू)[,!.\\s]*",
             option = RegexOption.IGNORE_CASE
         )
         return text.replace(wakeRegex, "").trim()
     }
 
-    /** Detects whether the query uses Hindi/Devanagari script. */
-    private fun looksHindi(text: String): Boolean {
-        return text.any { it in '\u0900'..'\u097F' }
+    private fun looksHindi(text: String): Boolean = text.any { it in '\u0900'..'\u097F' }
+
+    private fun normalizeHindiKeywords(input: String): String {
+        var s = input
+        val replacements = listOf(
+            "मोबाइल डेटा" to "mobile data",
+            "एयरप्लेन मोड" to "airplane mode",
+            "फ्लाइट मोड" to "airplane mode",
+            "डेटा" to "mobile data",
+            "फ्लैश लाइट" to "flashlight",
+            "फ्लैशलाइट" to "flashlight",
+            "बंद कर दो" to "band karo",
+            "बंद कर दे" to "band kar de",
+            "बंद करो" to "band karo",
+            "बंद" to "band",
+            "चालू कर दो" to "on",
+            "चालू करो" to "on",
+            "चालू" to "on",
+            "खोल दो" to "khol do",
+            "खोल दे" to "khol de",
+            "खोलो" to "kholo",
+            "ओपन करो" to "open karo",
+            "ओपन" to "open",
+            "बढ़ा दो" to "up",
+            "बढ़ाओ" to "up",
+            "कम कर दो" to "down",
+            "कम करो" to "down",
+            "स्क्रीन लॉक" to "lock screen",
+            "लॉक स्क्रीन" to "lock screen",
+            "लॉक करो" to "lock screen",
+            "स्प्लिट स्क्रीन" to "split screen",
+            "स्क्रॉल डाउन" to "scroll down",
+            "नीचे स्क्रॉल" to "scroll down",
+            "ऊपर स्क्रॉल" to "scroll up",
+            "स्क्रीन पढ़ो" to "read screen",
+            "होम स्क्रीन" to "home screen",
+            "यूट्यूब" to "youtube",
+            "व्हाट्सऐप" to "whatsapp",
+            "व्हाट्सएप" to "whatsapp",
+            "इंस्टाग्राम" to "instagram",
+            "इंस्टा" to "instagram",
+            "फेसबुक" to "facebook",
+            "टेलीग्राम" to "telegram",
+            "स्पॉटिफाई" to "spotify",
+            "कैमरा" to "camera",
+            "सेटिंग्स" to "settings",
+            "सेटिंग" to "settings",
+            "क्रोम" to "chrome",
+            "गूगल" to "google",
+            "मैप्स" to "maps",
+            "मैप" to "maps",
+            "गैलरी" to "gallery",
+            "कैलकुलेटर" to "calculator",
+            "टॉर्च" to "torch",
+            "लाइट" to "light",
+            "बत्ती" to "light",
+            "जलाओ" to "on",
+            "जला" to "on",
+            "ऑन" to "on",
+            "बुझाओ" to "off",
+            "ऑफ" to "off",
+            "आवाज़" to "volume",
+            "आवाज" to "volume",
+            "वॉल्यूम" to "volume",
+            "तेज़" to "up",
+            "तेज" to "up",
+            "धीमी" to "down",
+            "फुल" to "full",
+            "मीडियम" to "medium",
+            "म्यूट" to "mute",
+            "साइलेंट" to "mute",
+            "होम" to "home",
+            "वापस" to "back",
+            "पीछे" to "back",
+            "बैक" to "back",
+            "रीसेंट" to "recents",
+            "नोटिफिकेशन" to "notifications",
+            "स्क्रीनशॉट" to "screenshot",
+            "रीस्टार्ट" to "reboot",
+            "रीबूट" to "reboot",
+            "रिकवरी" to "recovery",
+            "टाइम" to "time",
+            "समय" to "time",
+            "तारीख" to "date",
+            "डेट" to "date",
+            "बैटरी" to "battery",
+            "चार्जिंग" to "charging",
+            "वाई-फाई" to "wifi",
+            "वाईफाई" to "wifi",
+            "ब्लूटूथ" to "bluetooth",
+            "ब्राइटनेस" to "brightness",
+            "रोशनी" to "brightness",
+            "प्रतिशत" to "%",
+            "परसेंट" to "%",
+            "कॉल करो" to "call"
+        )
+        for ((hi, en) in replacements) {
+            s = s.replace(hi, en)
+        }
+        return s.replace(Regex("\\s+"), " ").trim()
     }
 
-    /** Executes phone control commands (flashlight, volume, navigation, time, battery, search, app launch). */
     private fun handleDeviceCommand(context: Context, raw: String, lower: String): String? {
-        // Flashlight / Torch ON & OFF
+        // 0. Pending reboot confirmation (prevents accidental restarts from voice noise)
+        val pendingMode = pendingRebootMode
+        if (pendingMode != null && System.currentTimeMillis() - pendingRebootTime <= REBOOT_CONFIRM_WINDOW_MS) {
+            if (lower.contains("cancel") || lower.contains("mat karo") || lower.contains("rehne do") || lower == "no" || lower == "nahi") {
+                pendingRebootMode = null
+                return "Reboot cancel kar diya Boss!"
+            }
+            if (lower.contains("confirm") || lower.contains("haan reboot") || lower.contains("yes reboot") ||
+                lower.contains("haan restart") || lower.contains("yes restart")
+            ) {
+                pendingRebootMode = null
+                val res = ChikuRoot.rebootDevice(pendingMode)
+                return if (res.ok) "Phone reboot ho raha hai Boss!" else "Reboot ke liye Root access chahiye Boss!"
+            }
+        } else if (pendingMode != null) {
+            pendingRebootMode = null
+        }
+
+        // 1. Root 1-tap Auto-Setup command
+        if (lower.contains("root setup") || lower.contains("auto setup") ||
+            lower.contains("permissions on") || lower.contains("accessibility on")
+        ) {
+            return ChikuRoot.autoGrantAllAndEnableAccessibility(context).message
+        }
+
+        // 2. Flashlight / Torch
         val mentionsLight = lower.contains("flashlight") || lower.contains("torch") ||
             lower.contains("flash light") || lower.contains("batti") || lower.contains("light")
         if (mentionsLight) {
             val turnOn = lower.contains("on") || lower.contains("chalu") || lower.contains("jala") || lower.contains("start")
             val turnOff = lower.contains("off") || lower.contains("band") || lower.contains("bujha") || lower.contains("stop")
-            if (turnOn && !turnOff) {
-                return toggleFlashlight(context, true)
-            } else if (turnOff) {
-                return toggleFlashlight(context, false)
+            if (turnOn && !turnOff) return toggleFlashlight(context, true).message
+            if (turnOff) return toggleFlashlight(context, false).message
+        }
+
+        // 3. Airplane / Flight Mode (Root direct toggle)
+        if (lower.contains("airplane") || lower.contains("flight mode") || lower.contains("aeroplane")) {
+            val turnOn = lower.contains("on") || lower.contains("chalu") || lower.contains("enable")
+            val turnOff = lower.contains("off") || lower.contains("band") || lower.contains("disable")
+            if (turnOn && !turnOff) return setAirplaneModeHybrid(context, true).message
+            if (turnOff) return setAirplaneModeHybrid(context, false).message
+            return launchIntentSafe(context, Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS), "Airplane mode settings khol di Boss!").message
+        }
+
+        // 4. Wi-Fi ON/OFF (Root direct toggle)
+        if (lower.contains("wifi") || lower.contains("wi-fi")) {
+            val turnOn = lower.contains("on") || lower.contains("chalu") || lower.contains("enable") || lower.contains("start")
+            val turnOff = lower.contains("off") || lower.contains("band") || lower.contains("disable") || lower.contains("stop")
+            if (turnOn && !turnOff) return setWifiHybrid(context, true).message
+            if (turnOff) return setWifiHybrid(context, false).message
+            return openWifiPanel(context).message
+        }
+
+        // 5. Mobile Data ON/OFF (Root direct toggle)
+        if (lower.contains("mobile data") || lower.contains("cellular data") || Regex("\\bdata\\b").containsMatchIn(lower) ||
+            Regex("\\binternet\\b").containsMatchIn(lower)
+        ) {
+            val turnOn = lower.contains("on") || lower.contains("chalu") || lower.contains("enable") || lower.contains("start")
+            val turnOff = lower.contains("off") || lower.contains("band") || lower.contains("disable") || lower.contains("stop")
+            if (turnOn && !turnOff) return setMobileDataHybrid(context, true).message
+            if (turnOff) return setMobileDataHybrid(context, false).message
+        }
+
+        // 6. Bluetooth ON/OFF (Root direct toggle)
+        if (lower.contains("bluetooth")) {
+            val turnOn = lower.contains("on") || lower.contains("chalu") || lower.contains("enable") || lower.contains("start")
+            val turnOff = lower.contains("off") || lower.contains("band") || lower.contains("disable") || lower.contains("stop")
+            if (turnOn && !turnOff) return setBluetoothHybrid(context, true).message
+            if (turnOff) return setBluetoothHybrid(context, false).message
+            return launchIntentSafe(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS), "Bluetooth settings khol di Boss!").message
+        }
+
+        // 7. Brightness exact % / up / down (Root direct control)
+        if (lower.contains("brightness") || lower.contains("roshni") || lower.contains("chamak")) {
+            val pctMatch = Regex("(\\d{1,3})\\s*%?").find(lower)
+            return when {
+                pctMatch != null -> setBrightnessHybrid(context, pctMatch.groupValues[1].toInt()).message
+                lower.contains("full") || lower.contains("max") -> setBrightnessHybrid(context, 100).message
+                lower.contains("low") || lower.contains("min") || lower.contains("dim") -> setBrightnessHybrid(context, 15).message
+                lower.contains("medium") || lower.contains("half") || lower.contains("aadhi") -> setBrightnessHybrid(context, 50).message
+                lower.contains("up") || lower.contains("badha") || lower.contains("tez") || lower.contains("high") ->
+                    adjustBrightnessHybrid(context, +20).message
+                lower.contains("down") || lower.contains("kam") ->
+                    adjustBrightnessHybrid(context, -20).message
+                else -> launchIntentSafe(context, Intent(Settings.ACTION_DISPLAY_SETTINGS), "Display/Brightness settings khol di Boss!").message
             }
         }
 
-        // Volume controls
+        // 8. Volume controls
         if (lower.contains("volume") || lower.contains("awaz") || lower.contains("aawaz") || lower.contains("sound")) {
-            val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            return try {
-                when {
-                    lower.contains("up") || lower.contains("badha") || lower.contains("tez") || lower.contains("high") -> {
-                        audio.adjustVolume(AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-                        "Volume badha diya Boss!"
-                    }
-                    lower.contains("down") || lower.contains("kam") || lower.contains("low") || lower.contains("dhim") -> {
-                        audio.adjustVolume(AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
-                        "Volume kam kar diya Boss!"
-                    }
-                    lower.contains("mute") || lower.contains("silent") || lower.contains("band") -> {
-                        audio.adjustVolume(AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
-                        "Awaz mute kar di Boss!"
-                    }
-                    else -> null
-                }
-            } catch (e: Exception) {
-                "Volume change karne mein permission issue aaya Boss."
+            return when {
+                lower.contains("max") || lower.contains("full") -> controlVolume(context, "max").message
+                lower.contains("up") || lower.contains("badha") || lower.contains("tez") || lower.contains("high") ->
+                    controlVolume(context, "up").message
+                lower.contains("down") || lower.contains("kam") || lower.contains("low") || lower.contains("dhim") ->
+                    controlVolume(context, "down").message
+                lower.contains("mute") || lower.contains("silent") || lower.contains("band") ->
+                    controlVolume(context, "mute").message
+                else -> null
             }
         }
 
-        // Accessibility navigation shortcuts
+        // 9. Hybrid Navigation & Global Controls (Accessibility + Root backup)
         if (lower == "go home" || lower == "home" || lower == "home screen" || lower.contains("home jao")) {
-            val ok = ChikuAccessibilityService.instance?.performHome() ?: false
-            return if (ok) "Home screen par aa gaye Boss!" else "Iske liye app se Chiku Accessibility ON kar do Boss."
+            return performHybridNav("Home screen", { it.performHome() }, { ChikuRoot.keyEvent(3).ok }).message
         }
         if (lower == "go back" || lower == "back" || lower == "wapas" || lower.contains("piche jao") || lower.contains("back jao")) {
-            val ok = ChikuAccessibilityService.instance?.performBack() ?: false
-            return if (ok) "Back kar diya!" else "Iske liye app se Chiku Accessibility ON kar do Boss."
+            return performHybridNav("Back", { it.performBack() }, { ChikuRoot.keyEvent(4).ok }).message
         }
         if (lower.contains("recent app") || lower == "recents" || lower.contains("background app")) {
-            val ok = ChikuAccessibilityService.instance?.performRecents() ?: false
-            return if (ok) "Recent apps khol diye!" else "Iske liye app se Chiku Accessibility ON kar do Boss."
+            return performHybridNav("Recent apps", { it.performRecents() }, { ChikuRoot.keyEvent(187).ok }).message
         }
-        if (lower.contains("open notification") || lower.contains("notification kholo") || lower.contains("notifications dikhao")) {
-            val ok = ChikuAccessibilityService.instance?.performNotifications() ?: false
-            return if (ok) "Notifications panel khol diya!" else "Iske liye app se Chiku Accessibility ON kar do Boss."
+        if (lower.contains("open notification") || lower.contains("notification kholo") || lower == "notifications" || lower == "notification") {
+            return performHybridNav("Notifications", { it.performNotifications() }, { ChikuRoot.expandNotifications().ok }).message
+        }
+        if (lower.contains("quick settings") || lower.contains("control center")) {
+            return performHybridNav("Quick Settings", { it.performQuickSettings() }, { ChikuRoot.expandQuickSettings().ok }).message
+        }
+        if (lower.contains("screenshot") || lower.contains("screen shot")) {
+            return takeScreenshotHybrid(context).message
+        }
+        if (lower.contains("lock screen") || lower.contains("phone lock") || lower == "lock") {
+            return lockScreenHybrid().message
+        }
+        if (lower.contains("split screen")) {
+            return performHybridNav("Split screen", { it.performSplitScreen() }, { false }).message
+        }
+        if (lower.contains("power menu")) {
+            return performHybridNav("Power menu", { it.performPowerDialog() }, { false }).message
         }
         if (lower.contains("scroll down") || lower.contains("niche scroll") || lower.contains("neeche scroll")) {
-            val ok = ChikuAccessibilityService.instance?.scrollScreen(true) ?: false
-            return if (ok) "Neeche scroll kar diya!" else "Scroll ke liye Chiku Accessibility ON kar do Boss."
+            return scrollHybrid(context, true).message
         }
         if (lower.contains("scroll up") || lower.contains("upar scroll")) {
-            val ok = ChikuAccessibilityService.instance?.scrollScreen(false) ?: false
-            return if (ok) "Upar scroll kar diya!" else "Scroll ke liye Chiku Accessibility ON kar do Boss."
+            return scrollHybrid(context, false).message
         }
 
-        // Time & Date
+        // 10. Reboot / Recovery (safe 2-step confirmation)
+        if (lower.contains("reboot") || lower.contains("restart phone") || lower.contains("phone restart")) {
+            if (!ChikuRoot.isRootAvailable()) {
+                return "Reboot ke liye Magisk/KernelSU mein Chiku AI ko Root allow karo Boss!"
+            }
+            val mode = if (lower.contains("recovery")) "recovery" else "normal"
+            pendingRebootMode = mode
+            pendingRebootTime = System.currentTimeMillis()
+            val label = if (mode == "recovery") "Recovery mode mein reboot" else "Phone reboot"
+            return "$label karne ke liye 30 second mein 'confirm reboot' bolo ya likho Boss!"
+        }
+
+        // 11. Time, Date & Battery
         if (lower.contains("time") || lower.contains("samay") || lower.contains("kitne baje") || lower.contains("baja hai")) {
             val time = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
             return "Abhi $time ho rahe hain Boss!"
@@ -190,93 +397,332 @@ object ChikuBrain {
             val date = SimpleDateFormat("EEEE, d MMMM yyyy", Locale.getDefault()).format(Date())
             return "Aaj $date hai Boss!"
         }
-
-        // Battery Percentage & Charging State
         if (lower.contains("battery") || lower.contains("charging") || lower.contains("charge kitna")) {
             return getBatteryInfo(context)
         }
 
-        // Dial Phone Number (uses ACTION_DIAL so no extra CALL_PHONE permission is needed)
+        // 12. Dial Phone Number
         val dialRegex = Regex("(?:call|dial|phone lagao|call karo)\\s+([+]?[0-9][0-9\\s-]{4,})")
         dialRegex.find(lower)?.let { match ->
-            val digits = match.groupValues[1].replace(Regex("[^+0-9]"), "")
-            return try {
-                val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$digits")).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(intent)
-                "$digits dial kar rahi hoon Boss!"
-            } catch (e: Exception) {
-                "Dialer open karne mein problem aayi Boss."
-            }
+            return dialNumber(context, match.groupValues[1]).message
         }
 
-        // YouTube search / play song
-        val ytSearch = extractYouTubeQuery(raw)
-        if (!ytSearch.isNullOrBlank()) {
-            return try {
-                val encoded = URLEncoder.encode(ytSearch, "UTF-8")
-                val intent = Intent(
-                    Intent.ACTION_VIEW,
-                    Uri.parse("https://www.youtube.com/results?search_query=$encoded")
-                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                context.startActivity(intent)
-                "YouTube par '$ytSearch' search kar diya Boss!"
-            } catch (e: Exception) {
-                "YouTube kholne mein error aaya Boss."
-            }
+        // 13. YouTube & Google search
+        extractYouTubeQuery(raw)?.let { return openYouTubeSearch(context, it).message }
+        extractGoogleQuery(raw)?.let { return openGoogleSearch(context, it).message }
+
+        // 14. Close / Force-Stop App (Root power!)
+        extractCloseAppName(lower)?.let { target ->
+            return closeAppByName(context, target).message
         }
 
-        // Google web search
-        val googleQuery = extractGoogleQuery(raw)
-        if (!googleQuery.isNullOrBlank()) {
-            return try {
-                val encoded = URLEncoder.encode(googleQuery, "UTF-8")
-                val intent = Intent(
-                    Intent.ACTION_VIEW,
-                    Uri.parse("https://www.google.com/search?q=$encoded")
-                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                context.startActivity(intent)
-                "Google par '$googleQuery' khol diya Boss!"
-            } catch (e: Exception) {
-                "Browser kholne mein problem aayi Boss."
-            }
-        }
-
-        // Open any installed app
-        val appTarget = extractAppName(lower)
-        if (appTarget != null) {
-            return openAppByName(context, appTarget)
+        // 15. Direct Open App (simple single-step requests; complex multi-step goes to Gemini)
+        extractAppName(lower)?.let { target ->
+            return openAppByName(context, target).message
         }
 
         return null
     }
 
-    /** Turns the device rear flashlight ON or OFF safely using CameraManager. */
-    private fun toggleFlashlight(context: Context, enable: Boolean): String {
-        return try {
-            val camManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            var flashCamId: String? = null
-            for (id in camManager.cameraIdList) {
-                val chars = camManager.getCameraCharacteristics(id)
-                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-                if (hasFlash) {
-                    flashCamId = id
-                    break
-                }
+    private suspend fun processGeminiActions(context: Context, rawGeminiReply: String): String {
+        val matches = actionTagRegex.findAll(rawGeminiReply).toList()
+        val spokenText = rawGeminiReply.replace(actionTagRegex, "").replace(Regex("\\s+"), " ").trim()
+
+        if (matches.isEmpty()) {
+            return spokenText.ifEmpty { "Haan Boss, bolo!" }
+        }
+
+        var lastResult: ActionResult? = null
+        var firstError: String? = null
+        var previousWasAppOpen = false
+
+        for (match in matches) {
+            val type = match.groupValues[1].trim()
+            val param = match.groupValues[2].trim()
+
+            if (previousWasAppOpen) {
+                delay(1500L)
+            } else if (lastResult != null) {
+                delay(650L)
             }
-            if (flashCamId != null) {
-                camManager.setTorchMode(flashCamId, enable)
-                if (enable) "Flashlight ON kar di Boss!" else "Flashlight OFF kar di Boss!"
-            } else {
-                "Is phone mein flashlight nahi mili Boss."
+
+            val res = executeAction(context, type, param)
+            lastResult = res
+            if (!res.ok && firstError == null) {
+                firstError = res.message
             }
-        } catch (e: Exception) {
-            "Flashlight control nahi ho paya Boss."
+            previousWasAppOpen = (type == "OPEN_APP" || type == "YOUTUBE_SEARCH" || type == "GOOGLE_SEARCH")
+        }
+
+        return when {
+            firstError != null -> firstError
+            spokenText.isNotEmpty() -> spokenText
+            lastResult != null -> lastResult.message
+            else -> "Done Boss!"
         }
     }
 
-    /** Reads current battery percentage and charging status from sticky broadcast. */
+    private fun executeAction(context: Context, type: String, param: String): ActionResult {
+        val pLower = param.lowercase(Locale.getDefault()).trim()
+        return when (type) {
+            "OPEN_APP" -> openAppByName(context, normalizeHindiKeywords(pLower))
+            "CLOSE_APP" -> closeAppByName(context, normalizeHindiKeywords(pLower))
+            "YOUTUBE_SEARCH" -> openYouTubeSearch(context, param)
+            "GOOGLE_SEARCH" -> openGoogleSearch(context, param)
+            "DIAL" -> dialNumber(context, param)
+            "TORCH" -> toggleFlashlight(context, pLower == "on" || pLower == "true")
+            "WIFI" -> when (pLower) {
+                "on", "true", "enable" -> setWifiHybrid(context, true)
+                "off", "false", "disable" -> setWifiHybrid(context, false)
+                else -> openWifiPanel(context)
+            }
+            "DATA" -> setMobileDataHybrid(context, pLower != "off" && pLower != "false" && pLower != "disable")
+            "BLUETOOTH" -> when (pLower) {
+                "on", "true", "enable" -> setBluetoothHybrid(context, true)
+                "off", "false", "disable" -> setBluetoothHybrid(context, false)
+                else -> launchIntentSafe(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS), "Bluetooth settings khol di Boss!")
+            }
+            "AIRPLANE" -> when (pLower) {
+                "on", "true", "enable" -> setAirplaneModeHybrid(context, true)
+                "off", "false", "disable" -> setAirplaneModeHybrid(context, false)
+                else -> launchIntentSafe(context, Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS), "Airplane mode settings khol di Boss!")
+            }
+            "BRIGHTNESS" -> {
+                val num = Regex("(\\d{1,3})").find(pLower)?.groupValues?.get(1)?.toIntOrNull()
+                when {
+                    num != null -> setBrightnessHybrid(context, num)
+                    pLower == "up" -> adjustBrightnessHybrid(context, +20)
+                    pLower == "down" -> adjustBrightnessHybrid(context, -20)
+                    pLower == "max" || pLower == "full" -> setBrightnessHybrid(context, 100)
+                    pLower == "min" || pLower == "low" -> setBrightnessHybrid(context, 15)
+                    else -> launchIntentSafe(context, Intent(Settings.ACTION_DISPLAY_SETTINGS), "Display settings khol di Boss!")
+                }
+            }
+            "VOLUME" -> controlVolume(context, pLower)
+            "HOME" -> performHybridNav("Home screen", { it.performHome() }, { ChikuRoot.keyEvent(3).ok })
+            "BACK" -> performHybridNav("Back", { it.performBack() }, { ChikuRoot.keyEvent(4).ok })
+            "RECENTS" -> performHybridNav("Recent apps", { it.performRecents() }, { ChikuRoot.keyEvent(187).ok })
+            "NOTIFICATIONS" -> performHybridNav("Notifications", { it.performNotifications() }, { ChikuRoot.expandNotifications().ok })
+            "QUICK_SETTINGS" -> performHybridNav("Quick Settings", { it.performQuickSettings() }, { ChikuRoot.expandQuickSettings().ok })
+            "SCREENSHOT" -> takeScreenshotHybrid(context)
+            "LOCK_SCREEN" -> lockScreenHybrid()
+            "POWER_MENU" -> performHybridNav("Power menu", { it.performPowerDialog() }, { false })
+            "SPLIT_SCREEN" -> performHybridNav("Split screen", { it.performSplitScreen() }, { false })
+            "SCROLL" -> scrollHybrid(context, !pLower.equals("up", true))
+            "CLICK_TEXT" -> performClickText(context, param)
+            "TYPE_TEXT" -> performTypeText(context, param)
+            "SETTINGS" -> launchIntentSafe(context, Intent(Settings.ACTION_SETTINGS), "Settings khol di Boss!")
+            "AUTO_SETUP" -> {
+                val res = ChikuRoot.autoGrantAllAndEnableAccessibility(context)
+                ActionResult(res.ok, res.output)
+            }
+            else -> ActionResult(false, "Ye action abhi supported nahi hai Boss.")
+        }
+    }
+
+    // ---------- HYBRID ROOT + ACCESSIBILITY HELPERS ----------
+
+    private fun performHybridNav(
+        label: String,
+        accessibilityBlock: (ChikuAccessibilityService) -> Boolean,
+        rootBlock: () -> Boolean
+    ): ActionResult {
+        val access = ChikuAccessibilityService.instance
+        if (access != null && accessibilityBlock(access)) {
+            return ActionResult(true, "$label kar diya Boss!")
+        }
+        if (ChikuRoot.isRootAvailable() && rootBlock()) {
+            return ActionResult(true, "$label kar diya Boss!")
+        }
+        return ActionResult(false, "$label ke liye Root ya Accessibility allow karo Boss!")
+    }
+
+    private fun scrollHybrid(context: Context, forward: Boolean): ActionResult {
+        val label = if (forward) "Scroll down" else "Scroll up"
+        val access = ChikuAccessibilityService.instance
+        if (access != null && access.scrollScreen(forward)) {
+            return ActionResult(true, "$label kar diya Boss!")
+        }
+        if (ChikuRoot.isRootAvailable()) {
+            val metrics = context.resources.displayMetrics
+            val cx = (metrics.widthPixels * 0.5f).toInt()
+            val startY = (metrics.heightPixels * if (forward) 0.72f else 0.30f).toInt()
+            val endY = (metrics.heightPixels * if (forward) 0.28f else 0.72f).toInt()
+            if (ChikuRoot.swipe(cx, startY, cx, endY, 320).ok) {
+                return ActionResult(true, "$label kar diya Boss!")
+            }
+        }
+        return ActionResult(false, "Scroll ke liye Root ya Accessibility allow karo Boss!")
+    }
+
+    private fun takeScreenshotHybrid(context: Context): ActionResult {
+        if (ChikuRoot.isRootAvailable()) {
+            val res = ChikuRoot.takeScreenshot(context)
+            if (res.ok) return ActionResult(true, res.output)
+        }
+        val access = ChikuAccessibilityService.instance
+        if (access != null && access.performScreenshot()) {
+            return ActionResult(true, "Screenshot le liya Boss!")
+        }
+        return ActionResult(false, "Screenshot ke liye Root ya Accessibility allow karo Boss!")
+    }
+
+    private fun lockScreenHybrid(): ActionResult {
+        if (ChikuRoot.isRootAvailable() && ChikuRoot.lockScreen().ok) {
+            return ActionResult(true, "Screen lock kar di Boss!")
+        }
+        val access = ChikuAccessibilityService.instance
+        if (access != null && access.performLockScreen()) {
+            return ActionResult(true, "Screen lock kar di Boss!")
+        }
+        return ActionResult(false, "Screen lock ke liye Root ya Accessibility allow karo Boss!")
+    }
+
+    private fun setWifiHybrid(context: Context, enable: Boolean): ActionResult {
+        if (ChikuRoot.isRootAvailable()) {
+            val res = ChikuRoot.setWifi(enable)
+            if (res.ok) return ActionResult(true, if (enable) "Wi-Fi ON kar diya Boss!" else "Wi-Fi OFF kar diya Boss!")
+        }
+        return openWifiPanel(context)
+    }
+
+    private fun setMobileDataHybrid(context: Context, enable: Boolean): ActionResult {
+        if (ChikuRoot.isRootAvailable()) {
+            val res = ChikuRoot.setMobileData(enable)
+            if (res.ok) return ActionResult(true, if (enable) "Mobile Data ON kar diya Boss!" else "Mobile Data OFF kar diya Boss!")
+        }
+        val fallbackIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+        } else {
+            Intent(Settings.ACTION_DATA_ROAMING_SETTINGS)
+        }
+        return launchIntentSafe(context, fallbackIntent, "Direct data toggle ke liye Root chahiye — Internet panel khol diya Boss!")
+    }
+
+    private fun setBluetoothHybrid(context: Context, enable: Boolean): ActionResult {
+        if (ChikuRoot.isRootAvailable()) {
+            val res = ChikuRoot.setBluetooth(enable)
+            if (res.ok) return ActionResult(true, if (enable) "Bluetooth ON kar diya Boss!" else "Bluetooth OFF kar diya Boss!")
+        }
+        return launchIntentSafe(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS), "Bluetooth settings khol di Boss!")
+    }
+
+    private fun setAirplaneModeHybrid(context: Context, enable: Boolean): ActionResult {
+        if (ChikuRoot.isRootAvailable()) {
+            val res = ChikuRoot.setAirplaneMode(enable)
+            if (res.ok) return ActionResult(true, if (enable) "Airplane Mode ON kar diya Boss!" else "Airplane Mode OFF kar diya Boss!")
+        }
+        return launchIntentSafe(context, Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS), "Airplane mode settings khol di Boss!")
+    }
+
+    private fun setBrightnessHybrid(context: Context, percent: Int): ActionResult {
+        val safePct = percent.coerceIn(1, 100)
+        if (ChikuRoot.isRootAvailable()) {
+            val res = ChikuRoot.setBrightnessPercent(safePct)
+            if (res.ok) return ActionResult(true, "Brightness $safePct% kar di Boss!")
+        }
+        return launchIntentSafe(context, Intent(Settings.ACTION_DISPLAY_SETTINGS), "Brightness ke liye Root chahiye — Display settings khol di Boss!")
+    }
+
+    private fun adjustBrightnessHybrid(context: Context, deltaPct: Int): ActionResult {
+        val currentRaw = try {
+            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+        } catch (_: Exception) {
+            128
+        }
+        val currentPct = (currentRaw * 100 / 255).coerceIn(5, 100)
+        return setBrightnessHybrid(context, (currentPct + deltaPct).coerceIn(5, 100))
+    }
+
+    private fun performClickText(context: Context, target: String): ActionResult {
+        val service = ChikuAccessibilityService.instance
+        if (service == null) {
+            if (ChikuRoot.isRootAvailable()) {
+                ChikuRoot.enableAccessibilityOnly(context)
+                return ActionResult(false, "Accessibility auto-ON kar diya Boss! 2 second baad phir try karo.")
+            }
+            return ActionResult(false, "Button click ke liye Accessibility ON karo Boss!")
+        }
+        return if (service.clickTextOnScreen(target)) {
+            ActionResult(true, "'$target' par click kar diya Boss!")
+        } else {
+            ActionResult(false, "Screen par '$target' button nahi mila Boss.")
+        }
+    }
+
+    private fun performTypeText(context: Context, text: String): ActionResult {
+        val service = ChikuAccessibilityService.instance
+        if (service == null) {
+            if (ChikuRoot.isRootAvailable()) {
+                ChikuRoot.enableAccessibilityOnly(context)
+                return ActionResult(false, "Accessibility auto-ON kar diya Boss! 2 second baad phir try karo.")
+            }
+            return ActionResult(false, "Type karne ke liye Accessibility ON karo Boss!")
+        }
+        return if (service.typeTextOnScreen(text)) {
+            ActionResult(true, "'$text' type kar diya Boss!")
+        } else {
+            ActionResult(false, "Screen par koi active text box nahi mila Boss.")
+        }
+    }
+
+    private fun toggleFlashlight(context: Context, enable: Boolean): ActionResult {
+        return try {
+            val camManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            var backFlashId: String? = null
+            var anyFlashId: String? = null
+            for (id in camManager.cameraIdList) {
+                val chars = camManager.getCameraCharacteristics(id)
+                if (chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) {
+                    if (anyFlashId == null) anyFlashId = id
+                    if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
+                        backFlashId = id
+                        break
+                    }
+                }
+            }
+            val camId = backFlashId ?: anyFlashId
+            if (camId != null) {
+                camManager.setTorchMode(camId, enable)
+                ActionResult(true, if (enable) "Flashlight ON kar di Boss!" else "Flashlight OFF kar di Boss!")
+            } else {
+                ActionResult(false, "Is phone mein flashlight nahi mili Boss.")
+            }
+        } catch (e: Exception) {
+            ActionResult(false, "Flashlight control nahi ho paya Boss.")
+        }
+    }
+
+    private fun controlVolume(context: Context, mode: String): ActionResult {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return try {
+            when (mode) {
+                "max", "full" -> {
+                    val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, max, AudioManager.FLAG_SHOW_UI)
+                    ActionResult(true, "Media volume full kar diya Boss!")
+                }
+                "up" -> {
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    ActionResult(true, "Volume badha diya Boss!")
+                }
+                "down" -> {
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    ActionResult(true, "Volume kam kar diya Boss!")
+                }
+                "mute", "silent" -> {
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                    ActionResult(true, "Media mute kar diya Boss!")
+                }
+                else -> ActionResult(false, "Volume command samajh nahi aaya Boss.")
+            }
+        } catch (e: Exception) {
+            ActionResult(false, "Volume change blocked hai (Do Not Disturb check karo Boss).")
+        }
+    }
+
     private fun getBatteryInfo(context: Context): String {
         return try {
             val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -298,7 +744,43 @@ object ChikuBrain {
         }
     }
 
-    /** Extracts search text for YouTube commands like "youtube par arijit singh chalao". */
+    private fun dialNumber(context: Context, rawDigits: String): ActionResult {
+        val digits = rawDigits.replace(Regex("[^+0-9]"), "")
+        if (digits.length < 3) return ActionResult(false, "Valid phone number bolo Boss!")
+        return launchIntentSafe(
+            context,
+            Intent(Intent.ACTION_DIAL, Uri.parse("tel:$digits")),
+            "$digits dialer mein daal diya Boss!"
+        )
+    }
+
+    private fun openYouTubeSearch(context: Context, query: String): ActionResult {
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        return launchIntentSafe(
+            context,
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")),
+            "YouTube par '$query' search kar diya Boss!"
+        )
+    }
+
+    private fun openGoogleSearch(context: Context, query: String): ActionResult {
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        return launchIntentSafe(
+            context,
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$encoded")),
+            "Google par '$query' khol diya Boss!"
+        )
+    }
+
+    private fun openWifiPanel(context: Context): ActionResult {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+        } else {
+            Intent(Settings.ACTION_WIFI_SETTINGS)
+        }
+        return launchIntentSafe(context, intent, "Wi-Fi / Internet panel khol diya Boss!")
+    }
+
     private fun extractYouTubeQuery(raw: String): String? {
         val patterns = listOf(
             Regex("(?i)youtube\\s+(?:par|pe|mein|me|on)\\s+(.+?)(?:\\s+(?:chalao|lagao|play karo|search karo|dhundo|dikhao))?$"),
@@ -314,7 +796,6 @@ object ChikuBrain {
         return null
     }
 
-    /** Extracts search text for Google commands like "google par weather search karo". */
     private fun extractGoogleQuery(raw: String): String? {
         val patterns = listOf(
             Regex("(?i)google\\s+(?:par|pe|mein|me)\\s+(.+?)(?:\\s+(?:search karo|dhundo|dikhao|kholo))?$"),
@@ -330,16 +811,20 @@ object ChikuBrain {
         return null
     }
 
-    /** Extracts app name from "open youtube", "whatsapp kholo", "camera chalu karo", etc. */
-    private fun extractAppName(lower: String): String? {
+    private fun extractCloseAppName(lower: String): String? {
         val patterns = listOf(
-            Regex("^(?:open|launch|start)\\s+(.+)$"),
-            Regex("^(.+?)\\s+(?:kholo|khol do|open karo|chalu karo|start karo|chalao)$")
+            Regex("^(?:close|kill|stop|force stop)\\s+(.+)$"),
+            Regex("^(.+?)\\s+(?:band karo|band kar do|band kar de|band kar|close karo|close kar do|kill karo|kill kar do|stop karo)$")
+        )
+        val blocked = setOf(
+            "light", "torch", "flashlight", "batti", "wifi", "wi-fi", "data", "mobile data",
+            "net", "internet", "bluetooth", "airplane", "airplane mode", "flight mode",
+            "volume", "awaz", "aawaz", "sound", "screen", "phone", "mobile", "chiku"
         )
         for (p in patterns) {
             p.find(lower)?.let { match ->
-                val candidate = match.groupValues[1].replace(" app", "").trim()
-                if (candidate.isNotEmpty() && candidate != "light" && candidate != "torch" && candidate != "flashlight") {
+                val candidate = match.groupValues[1].replace(Regex("\\b(app|mera|meri|the)\\b"), "").trim()
+                if (candidate.isNotEmpty() && candidate !in blocked) {
                     return candidate
                 }
             }
@@ -347,32 +832,30 @@ object ChikuBrain {
         return null
     }
 
-    /** Attempts to launch a system action, known app package, or dynamically matched launcher app. */
-    private fun openAppByName(context: Context, name: String): String {
-        val pm = context.packageManager
-
-        when {
-            name.contains("setting") -> return launchIntentSafe(
-                context,
-                Intent(Settings.ACTION_SETTINGS),
-                "Settings khol di Boss!"
-            )
-            name.contains("camera") -> return launchIntentSafe(
-                context,
-                Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA),
-                "Camera khol diya Boss!"
-            )
-            name.contains("wifi") || name.contains("wi-fi") -> return launchIntentSafe(
-                context,
-                Intent(Settings.ACTION_WIFI_SETTINGS),
-                "Wi-Fi settings khol di Boss!"
-            )
-            name.contains("bluetooth") -> return launchIntentSafe(
-                context,
-                Intent(Settings.ACTION_BLUETOOTH_SETTINGS),
-                "Bluetooth settings khol di Boss!"
-            )
+    private fun extractAppName(lower: String): String? {
+        val patterns = listOf(
+            Regex("^(?:open|launch|start)\\s+(.+)$"),
+            Regex("^(.+?)\\s+(?:kholo|khol do|khol de|open karo|open kar do|chalu karo|start karo)$")
+        )
+        val blocked = setOf(
+            "light", "torch", "flashlight", "wifi", "wi-fi", "data", "mobile data",
+            "bluetooth", "airplane mode", "notifications", "notification", "quick settings"
+        )
+        for (p in patterns) {
+            p.find(lower)?.let { match ->
+                val candidate = match.groupValues[1].replace(Regex("\\b(app|the|mera|meri)\\b"), "").trim()
+                if (candidate.isNotEmpty() && candidate !in blocked && !candidate.contains("khol kar")) {
+                    return candidate
+                }
+            }
         }
+        return null
+    }
+
+    private fun resolvePackageByName(context: Context, nameInput: String): Pair<String, String>? {
+        val name = nameInput.trim().lowercase(Locale.getDefault())
+        if (name.isEmpty()) return null
+        val pm = context.packageManager
 
         val aliases = mapOf(
             "whatsapp" to "com.whatsapp",
@@ -392,53 +875,93 @@ object ChikuBrain {
             "gmail" to "com.google.android.gm",
             "photos" to "com.google.android.apps.photos",
             "gallery" to "com.google.android.apps.photos",
-            "calculator" to "com.google.android.calculator"
+            "calculator" to "com.google.android.calculator",
+            "paytm" to "net.one97.paytm",
+            "phonepe" to "com.phonepe.app",
+            "gpay" to "com.google.android.apps.nbu.paisa.user"
         )
 
         aliases[name]?.let { pkg ->
-            pm.getLaunchIntentForPackage(pkg)?.let { intent ->
-                return launchIntentSafe(context, intent, "${name.replaceFirstChar { it.uppercase() }} khol diya Boss!")
+            if (pm.getLaunchIntentForPackage(pkg) != null) {
+                return pkg to name.replaceFirstChar { it.uppercase() }
             }
         }
 
-        // Dynamic scan of all launcher apps installed on the user's phone
         return try {
-            val mainIntent = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_LAUNCHER)
-            }
+            val mainIntent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
             val apps = pm.queryIntentActivities(mainIntent, 0)
             val matched = apps.firstOrNull { resolveInfo ->
                 val label = resolveInfo.loadLabel(pm).toString().lowercase(Locale.getDefault())
                 label == name || label.contains(name)
             }
             if (matched != null) {
-                val pkg = matched.activityInfo.packageName
-                val label = matched.loadLabel(pm).toString()
-                val launch = pm.getLaunchIntentForPackage(pkg)
-                if (launch != null) {
-                    launchIntentSafe(context, launch, "$label khol diya Boss!")
-                } else {
-                    "$label start nahi ho paya Boss."
-                }
+                matched.activityInfo.packageName to matched.loadLabel(pm).toString()
             } else {
-                "'$name' app phone mein nahi mila Boss!"
+                null
             }
-        } catch (e: Exception) {
-            "App kholne mein error aaya Boss."
+        } catch (_: Exception) {
+            null
         }
     }
 
-    private fun launchIntentSafe(context: Context, intent: Intent, successMsg: String): String {
+    private fun openAppByName(context: Context, nameInput: String): ActionResult {
+        val name = nameInput.trim().lowercase(Locale.getDefault())
+        if (name.isEmpty()) return ActionResult(false, "App ka naam bolo Boss!")
+
+        when {
+            name.contains("wifi") || name.contains("wi-fi") || name.contains("internet") ->
+                return openWifiPanel(context)
+            name.contains("bluetooth") ->
+                return launchIntentSafe(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS), "Bluetooth settings khol di Boss!")
+            name.contains("brightness") || name.contains("display") ->
+                return launchIntentSafe(context, Intent(Settings.ACTION_DISPLAY_SETTINGS), "Display settings khol di Boss!")
+            name.contains("setting") ->
+                return launchIntentSafe(context, Intent(Settings.ACTION_SETTINGS), "Settings khol di Boss!")
+            name.contains("camera") ->
+                return launchIntentSafe(context, Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA), "Camera khol diya Boss!")
+        }
+
+        val resolved = resolvePackageByName(context, name)
+            ?: return ActionResult(false, "'$name' app phone mein nahi mila Boss!")
+        val (pkg, label) = resolved
+        val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+            ?: return ActionResult(false, "$label start nahi ho paya Boss.")
+        return launchIntentSafe(context, launch, "$label khol diya Boss!")
+    }
+
+    private fun closeAppByName(context: Context, nameInput: String): ActionResult {
+        if (!ChikuRoot.isRootAvailable()) {
+            return ActionResult(false, "App force-stop karne ke liye Root access allow karo Boss!")
+        }
+        val resolved = resolvePackageByName(context, nameInput)
+            ?: return ActionResult(false, "'$nameInput' app phone mein nahi mila Boss!")
+        val (pkg, label) = resolved
+        val res = ChikuRoot.forceStopPackage(pkg)
+        return if (res.ok) {
+            ActionResult(true, "$label band kar diya Boss!")
+        } else {
+            ActionResult(false, res.output.ifBlank { "$label band nahi ho paya Boss." })
+        }
+    }
+
+    private fun launchIntentSafe(context: Context, intent: Intent, successMsg: String): ActionResult {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-            successMsg
+            ActionResult(true, successMsg)
         } catch (e: Exception) {
-            "Yeh app open nahi ho paya Boss."
+            val access = ChikuAccessibilityService.instance
+            if (access != null) {
+                try {
+                    access.startActivity(intent)
+                    return ActionResult(true, successMsg)
+                } catch (_: Exception) {
+                }
+            }
+            ActionResult(false, "App open blocked hua Boss. Overlay permission check kar lo!")
         }
     }
 
-    /** Safely evaluates simple two-number math expressions in Hindi/Hinglish/English. */
     private fun handleMathCommand(lower: String): String? {
         val normalized = lower
             .replace("plus", "+")
@@ -452,7 +975,6 @@ object ChikuBrain {
             .replace("divide by", "/")
             .replace("divided by", "/")
             .replace("bhaag", "/")
-            // Only replace 'x' with '*' when it sits between digits (e.g., 5x4 or 5 x 4)
             .replace(Regex("(?<=\\d)\\s*x\\s*(?=\\d)"), "*")
 
         val mathRegex = Regex("(-?\\d+(?:\\.\\d+)?)\\s*([+\\-*/])\\s*(-?\\d+(?:\\.\\d+)?)")
@@ -477,7 +999,6 @@ object ChikuBrain {
         return "Iska jawab $formatted hai Boss!"
     }
 
-    /** Built-in friendly offline responses in Hinglish so Chiku always feels alive. */
     private fun handleOfflineChat(lower: String): String? {
         val jokes = listOf(
             "Ek baar phone ne charger se kaha: Tum mere bina kuch nahi! Charger bola: Tu toh mere bina mar hi jayega!",
@@ -508,26 +1029,18 @@ object ChikuBrain {
                 "Mera naam Chiku AI hai—tumhari personal floating AI assistant!"
             lower.contains("kisne banaya") || lower.contains("who made you") ->
                 "Mujhe mere Boss ne apne Android phone ke liye specially banaya hai!"
-            lower.contains("joke") || lower.contains("chutkula") || lower.contains("hasa") ->
-                jokes.random()
-            lower.contains("motivat") || lower.contains("quote") || lower.contains("suvichar") ->
-                quotes.random()
-            lower.contains("thank") || lower.contains("shukriya") || lower.contains("dhanyawad") ->
-                "Welcome Boss! Hamesha ready hoon."
-            lower.contains("love you") || lower.contains("pyaar") ->
-                "Aww, main bhi hamesha tumhare saath hoon Boss!"
-            lower.contains("bye") || lower.contains("alvida") ->
-                "Bye Boss! Jab zaroorat ho bas mujhe tap kar dena."
+            lower.contains("joke") || lower.contains("chutkula") || lower.contains("hasa") -> jokes.random()
+            lower.contains("motivat") || lower.contains("quote") || lower.contains("suvichar") -> quotes.random()
+            lower.contains("thank") || lower.contains("shukriya") || lower.contains("dhanyawad") -> "Welcome Boss! Hamesha ready hoon."
+            lower.contains("love you") || lower.contains("pyaar") -> "Aww, main bhi hamesha tumhare saath hoon Boss!"
+            lower.contains("bye") || lower.contains("alvida") -> "Bye Boss! Jab zaroorat ho bas mujhe bula lena."
             lower.contains("help") || lower.contains("kya kar sakti") || lower.contains("commands") ->
-                "Main apps khol sakti hoon, YouTube/Google search, Torch ON/OFF, Volume, Time, Battery, Math, Jokes, aur Online AI answers de sakti hoon!"
+                "Main apps open/close, Wi-Fi, Data, Bluetooth, Airplane mode, Brightness %, Torch, Volume, Back/Home/Scroll, Screenshot, Lock, Screen Click/Type, aur AI answers de sakti hoon!"
             else -> null
         }
     }
 
-    private data class GeminiResult(val text: String?, val authError: Boolean = false)
-
-    /** Calls Google's Gemini REST API (gemini-3.5-flash-lite) using the user's own API key. */
-    private fun askGemini(apiKey: String, prompt: String): GeminiResult {
+    private fun askGemini(apiKey: String, prompt: String, screenContext: String?): GeminiResult {
         var conn: HttpURLConnection? = null
         return try {
             val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
@@ -549,20 +1062,46 @@ object ChikuBrain {
                     })
                 }
             }
+
+            val userPrompt = if (!screenContext.isNullOrBlank()) {
+                "User asked: \"$prompt\"\n\nCurrent screen text: $screenContext"
+            } else {
+                prompt
+            }
             contentsArray.put(JSONObject().apply {
                 put("role", "user")
-                put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
             })
+
+            val systemPrompt = "You are Chiku, a smart, cute Android floating AI assistant with Hybrid Root + Accessibility phone control. " +
+                "Reply briefly (1-2 short sentences) in the user's language (natural Hinglish if user speaks Hinglish/Hindi). " +
+                "No markdown (*, #, bullets) because replies are spoken aloud.\n" +
+                "When the user wants a phone action, prefix your reply with exact tags:\n" +
+                "[ACTION:OPEN_APP|app name]\n" +
+                "[ACTION:CLOSE_APP|app name]\n" +
+                "[ACTION:YOUTUBE_SEARCH|query]\n" +
+                "[ACTION:GOOGLE_SEARCH|query]\n" +
+                "[ACTION:DIAL|phone digits]\n" +
+                "[ACTION:TORCH|on] or [ACTION:TORCH|off]\n" +
+                "[ACTION:WIFI|on] or [ACTION:WIFI|off]\n" +
+                "[ACTION:DATA|on] or [ACTION:DATA|off]\n" +
+                "[ACTION:BLUETOOTH|on] or [ACTION:BLUETOOTH|off]\n" +
+                "[ACTION:AIRPLANE|on] or [ACTION:AIRPLANE|off]\n" +
+                "[ACTION:BRIGHTNESS|1-100 or up/down/max/min]\n" +
+                "[ACTION:VOLUME|up/down/max/mute]\n" +
+                "[ACTION:HOME], [ACTION:BACK], [ACTION:RECENTS], [ACTION:NOTIFICATIONS], [ACTION:QUICK_SETTINGS]\n" +
+                "[ACTION:SCREENSHOT], [ACTION:LOCK_SCREEN], [ACTION:SPLIT_SCREEN], [ACTION:POWER_MENU]\n" +
+                "[ACTION:SCROLL|down] or [ACTION:SCROLL|up]\n" +
+                "[ACTION:CLICK_TEXT|visible button label]\n" +
+                "[ACTION:TYPE_TEXT|text to type]\n" +
+                "[ACTION:SETTINGS], [ACTION:AUTO_SETUP]\n" +
+                "Never reboot automatically; if user asks to reboot/restart, ask them to say 'confirm reboot'.\n" +
+                "For normal chat or knowledge questions, do NOT output any [ACTION:...] tag."
 
             val body = JSONObject().apply {
                 put("system_instruction", JSONObject().put(
                     "parts",
-                    JSONArray().put(JSONObject().put(
-                        "text",
-                        "You are Chiku, a cute, loyal, smart Android floating AI assistant. " +
-                            "Always reply briefly (1 to 3 short sentences) in the user's language (natural Hinglish if user writes Hinglish/Hindi). " +
-                            "Avoid markdown formatting like asterisks, bullets, or hashtags because replies are read aloud by TTS."
-                    ))
+                    JSONArray().put(JSONObject().put("text", systemPrompt))
                 ))
                 put("contents", contentsArray)
                 put("generationConfig", JSONObject().put("maxOutputTokens", 512))
@@ -579,12 +1118,8 @@ object ChikuBrain {
                 BufferedReader(InputStreamReader(s, "UTF-8")).use { it.readText() }
             }.orEmpty()
 
-            if (code == 400 || code == 401 || code == 403) {
-                return GeminiResult(null, authError = true)
-            }
-            if (code !in 200..299 || responseText.isEmpty()) {
-                return GeminiResult(null)
-            }
+            if (code == 400 || code == 401 || code == 403) return GeminiResult(null, authError = true)
+            if (code !in 200..299 || responseText.isEmpty()) return GeminiResult(null)
 
             val json = JSONObject(responseText)
             val candidates = json.optJSONArray("candidates") ?: return GeminiResult(null)
@@ -593,28 +1128,31 @@ object ChikuBrain {
                 ?.optJSONObject("content")
                 ?.optJSONArray("parts") ?: return GeminiResult(null)
 
-            var answer: String? = null
+            var rawAnswer: String? = null
             for (i in 0 until parts.length()) {
                 val part = parts.optJSONObject(i) ?: continue
                 if (part.optBoolean("thought", false)) continue
                 val txt = part.optString("text", "").trim()
                 if (txt.isNotEmpty()) {
-                    answer = cleanMarkdown(txt)
+                    rawAnswer = cleanMarkdown(txt)
                     break
                 }
             }
 
-            if (answer != null) {
-                synchronized(historyLock) {
-                    conversationHistory.add("user" to prompt)
-                    conversationHistory.add("model" to answer)
-                    while (conversationHistory.size > MAX_HISTORY_PAIRS * 2) {
-                        conversationHistory.removeAt(0)
+            if (rawAnswer != null) {
+                val historyReply = rawAnswer.replace(actionTagRegex, "").replace(Regex("\\s+"), " ").trim()
+                if (historyReply.isNotEmpty()) {
+                    synchronized(historyLock) {
+                        conversationHistory.add("user" to prompt)
+                        conversationHistory.add("model" to historyReply)
+                        while (conversationHistory.size > MAX_HISTORY_PAIRS * 2) {
+                            conversationHistory.removeAt(0)
+                        }
                     }
                 }
             }
 
-            GeminiResult(answer)
+            GeminiResult(rawAnswer)
         } catch (e: Exception) {
             GeminiResult(null)
         } finally {
@@ -622,7 +1160,6 @@ object ChikuBrain {
         }
     }
 
-    /** Queries DuckDuckGo's free Instant Answer API (no API key required). */
     private fun askDuckDuckGo(rawQuery: String): String? {
         var conn: HttpURLConnection? = null
         return try {
@@ -638,13 +1175,10 @@ object ChikuBrain {
             if (conn.responseCode !in 200..299) return null
             val text = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
             val json = JSONObject(text)
-
             val directAnswer = json.optString("Answer", "").trim()
             if (directAnswer.isNotEmpty()) return shortenForBubble(cleanMarkdown(directAnswer))
-
             val abstract = json.optString("AbstractText", "").trim()
             if (abstract.isNotEmpty()) return shortenForBubble(cleanMarkdown(abstract))
-
             null
         } catch (e: Exception) {
             null
@@ -653,7 +1187,6 @@ object ChikuBrain {
         }
     }
 
-    /** Queries Wikipedia Opensearch + REST Summary API (free, no API key required). */
     private fun askWikipedia(rawQuery: String, useHindi: Boolean): String? {
         val searchTopic = stripQuestionFillers(rawQuery)
         if (searchTopic.length < 2) return null
@@ -711,12 +1244,9 @@ object ChikuBrain {
         }
     }
 
-    /** Removes common English/Hinglish question phrasing so search engines find exact subjects. */
     private fun stripQuestionFillers(raw: String): String {
         return raw.replace(
-            Regex(
-                "(?i)\\b(what is|who is|tell me about|explain|define|kya hai|kaun hai|kaun tha|kya hota hai|ke bare mein batao|batao|bataiye|please)\\b"
-            ),
+            Regex("(?i)\\b(what is|who is|tell me about|explain|define|kya hai|kaun hai|kaun tha|kya hota hai|ke bare mein batao|batao|bataiye|please)\\b"),
             " "
         ).replace(Regex("[?.,!]+"), " ").replace(Regex("\\s+"), " ").trim()
     }
@@ -730,7 +1260,6 @@ object ChikuBrain {
             .trim()
     }
 
-    /** Keeps answers concise (max 2 sentences / ~220 chars) for floating bubble & TTS readability. */
     private fun shortenForBubble(text: String): String {
         val clean = text.replace(Regex("\\s+"), " ").trim()
         val sentences = clean.split(Regex("(?<=[.!?।])\\s+"))
