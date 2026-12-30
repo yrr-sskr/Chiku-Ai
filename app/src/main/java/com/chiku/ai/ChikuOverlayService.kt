@@ -18,7 +18,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -190,6 +189,12 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
     override fun onCreate() {
         super.onCreate()
         instance = this
+
+        // Startup par hi background mein Root se saari permissions auto-grant karo
+        serviceScope.launch(Dispatchers.IO) {
+            ChikuSystemAccess.grantAllSystemPermissions(this@ChikuOverlayService)
+        }
+
         startForegroundNotification()
 
         val prefs = getSharedPreferences(ChikuBrain.PREFS_NAME, Context.MODE_PRIVATE)
