@@ -60,12 +60,41 @@ class ChikuAccessibilityService : AccessibilityService() {
         return null
     }
 
+    // Screen ka saara visible text padhta hai (ChikuBrain ke liye)
+    fun readScreenText(): String {
+        val root = rootInActiveWindow ?: return ""
+        val sb = StringBuilder()
+        collectText(root, sb, 0)
+        return sb.toString().trim()
+    }
+
+    private fun collectText(node: AccessibilityNodeInfo?, sb: StringBuilder, depth: Int) {
+        if (node == null || depth > 20 || sb.length > 4000) return
+        val t = node.text?.toString()?.trim().orEmpty()
+        val d = node.contentDescription?.toString()?.trim().orEmpty()
+        if (t.isNotEmpty()) sb.append(t).append('\n')
+        else if (d.isNotEmpty()) sb.append(d).append('\n')
+
+        for (i in 0 until node.childCount) {
+            collectText(node.getChild(i), sb, depth + 1)
+        }
+    }
+
+    // System global actions (ChikuBrain ke liye — Boolean return karte hain)
+    fun performHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
+    fun performBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
+    fun performRecents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
+    fun performNotifications(): Boolean = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+    fun performQuickSettings(): Boolean = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+    fun performSplitScreen(): Boolean = performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
+    fun performPowerDialog(): Boolean = performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+
     // Backup non-root tap
-    fun performTap(x: Float, y: Float) {
+    fun performTap(x: Float, y: Float): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
             .build()
-        dispatchGesture(gesture, null, null)
+        return dispatchGesture(gesture, null, null)
     }
 }
