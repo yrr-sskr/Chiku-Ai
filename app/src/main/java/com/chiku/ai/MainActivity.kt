@@ -10,11 +10,13 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -38,6 +40,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -51,8 +55,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var testReplyText: TextView
 
     private var testTts: TextToSpeech? = null
-    private var triedGoogleTestTts = false
-    private var pendingTestSpeech: String? = null
+    private var triedDefaultTestTts = false
+    private var pendingLocalTestSpeech: String? = null
+    private var testMediaPlayer: MediaPlayer? = null
+    private var testWavFile: File? = null
 
     private val reqCodeMic = 101
     private val reqCodeNotif = 102
@@ -94,17 +100,8 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(4) })
 
-        val hasTalkSprite = try {
-            assets.list("")?.contains("chiku_avatar_talk.png") == true
-        } catch (_: Exception) {
-            false
-        }
         val subtitle = TextView(this).apply {
-            text = if (hasTalkSprite) {
-                "LIVE Mic • Hybrid Root • Lip-Sync Active"
-            } else {
-                "LIVE Mic • Hybrid Root • Talk Bounce + Wave"
-            }
+            text = "Free Roam • Realistic AI Voice • Permanent Live Mic"
             setTextColor(Color.parseColor("#7DD3FC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             gravity = Gravity.CENTER
@@ -114,7 +111,7 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(16) })
 
-        // Card 1: Live Hybrid Status & Controls
+        // Card 1: Live Hybrid Status & Main Controls
         val controlCard = createCard()
         rootStatusText = createStatusLine()
         overlayStatusText = createStatusLine()
@@ -139,16 +136,34 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val btnStart = createStyledButton("Start Chiku AI (LIVE Mic)", "#0284C7") {
+        val btnStart = createStyledButton("Start Chiku AI (Roaming + LIVE Mic)", "#0284C7") {
             checkPermissionsAndStart()
         }
         val btnStop = createStyledButton("Stop Chiku AI", "#334155") {
             stopService(Intent(this, ChikuOverlayService::class.java))
             Toast.makeText(this, "Chiku AI Stopped", Toast.LENGTH_SHORT).show()
         }
-        val btnTestVoice = createStyledButton("🔊 Test Voice & Talking", "#0D9488") {
+        val btnTestVoice = createStyledButton("🔊 Test Realistic Voice", "#0D9488") {
             testChikuVoice()
         }
+
+        val isRoamingOn = prefs.getBoolean(ChikuBrain.KEY_ROAMING_ENABLED, true)
+        lateinit var btnRoamToggle: Button
+        btnRoamToggle = createStyledButton(
+            if (isRoamingOn) "🚶 Screen Roaming: ON" else "🚶 Screen Roaming: OFF",
+            if (isRoamingOn) "#0F766E" else "#475569"
+        ) {
+            val next = !prefs.getBoolean(ChikuBrain.KEY_ROAMING_ENABLED, true)
+            prefs.edit().putBoolean(ChikuBrain.KEY_ROAMING_ENABLED, next).apply()
+            btnRoamToggle.text = if (next) "🚶 Screen Roaming: ON" else "🚶 Screen Roaming: OFF"
+            btnRoamToggle.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor(if (next) "#0F766E" else "#475569"))
+            }
+            ChikuOverlayService.instance?.refreshRoamingSetting()
+        }
+
         val btnAccess = createStyledButton("Enable Accessibility Manually", "#1E3A5F") {
             try {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -163,12 +178,82 @@ class MainActivity : AppCompatActivity() {
         controlCard.addView(accessStatusText)
         controlCard.addView(btnRootSetup, fullWidthButtonParams(dp(10)))
         controlCard.addView(btnStart, fullWidthButtonParams(dp(8)))
+        controlCard.addView(btnRoamToggle, fullWidthButtonParams(dp(8)))
         controlCard.addView(btnTestVoice, fullWidthButtonParams(dp(8)))
         controlCard.addView(btnStop, fullWidthButtonParams(dp(8)))
         controlCard.addView(btnAccess, fullWidthButtonParams(dp(8)))
         root.addView(controlCard, cardParams())
 
-        // Card 2: In-App Instant Test Chat
+        // Card 2: Realistic Human Voice Picker
+        val voiceCard = createCard()
+        voiceCard.addView(createSectionHeader("Realistic Voice Settings (No Cartoon Voice)"))
+
+        val modeHint = TextView(this).apply {
+            text = "Gemini API Key hone par 'Real AI Voice' insaan jaisi natural Hindi/Hinglish bolegi. Offline hone par Google HD local voice (natural pitch 0.96) chalegi."
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        }
+        voiceCard.addView(modeHint, fullWidthButtonParams(dp(4)))
+
+        val voiceModeGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        val rbAiVoice = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Real AI Voice (HD)"
+            setTextColor(Color.WHITE)
+        }
+        val rbLocalVoice = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Phone Voice (HD)"
+            setTextColor(Color.WHITE)
+        }
+        voiceModeGroup.addView(rbAiVoice)
+        voiceModeGroup.addView(rbLocalVoice)
+        val useAiDefault = prefs.getBoolean(ChikuBrain.KEY_AI_VOICE_ENABLED, true)
+        voiceModeGroup.check(if (useAiDefault) rbAiVoice.id else rbLocalVoice.id)
+        voiceModeGroup.setOnCheckedChangeListener { _, checkedId ->
+            prefs.edit().putBoolean(ChikuBrain.KEY_AI_VOICE_ENABLED, checkedId == rbAiVoice.id).apply()
+            ChikuOverlayService.instance?.refreshVoiceSettings()
+        }
+        voiceCard.addView(voiceModeGroup, fullWidthButtonParams(dp(6)))
+
+        val speakerLabel = TextView(this).apply {
+            text = "AI Voice Character:"
+            setTextColor(Color.parseColor("#BAE6FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        voiceCard.addView(speakerLabel, fullWidthButtonParams(dp(6)))
+
+        val speakerGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        val currentSpeaker = prefs.getString(ChikuBrain.KEY_AI_VOICE_NAME, "Aoede") ?: "Aoede"
+        val speakers = listOf("Aoede", "Kore", "Leda", "Zephyr")
+        val speakerButtons = speakers.map { name ->
+            RadioButton(this).apply {
+                id = View.generateViewId()
+                text = name
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            }.also { speakerGroup.addView(it) }
+        }
+        val checkedSpeakerIdx = speakers.indexOf(currentSpeaker).coerceAtLeast(0)
+        speakerGroup.check(speakerButtons[checkedSpeakerIdx].id)
+        speakerGroup.setOnCheckedChangeListener { _, checkedId ->
+            val picked = speakerButtons.firstOrNull { it.id == checkedId }?.text?.toString() ?: "Aoede"
+            prefs.edit().putString(ChikuBrain.KEY_AI_VOICE_NAME, picked).apply()
+            Toast.makeText(this, "Voice set: $picked", Toast.LENGTH_SHORT).show()
+        }
+        voiceCard.addView(speakerGroup, fullWidthButtonParams(dp(2)))
+
+        val btnDownloadHdVoice = createStyledButton("Download Offline HD Voice Data", "#1E3A5F") {
+            try {
+                startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
+            } catch (_: Exception) {
+                Toast.makeText(this, "TTS settings open nahi hui", Toast.LENGTH_SHORT).show()
+            }
+        }
+        voiceCard.addView(btnDownloadHdVoice, fullWidthButtonParams(dp(8)))
+        root.addView(voiceCard, cardParams())
+
+        // Card 3: In-App Instant Test Chat
         val chatCard = createCard()
         chatCard.addView(createSectionHeader("Instant Test Chat (Yahin Try Karo)"))
         val testInput = EditText(this).apply {
@@ -205,9 +290,9 @@ class MainActivity : AppCompatActivity() {
         chatCard.addView(testReplyText, fullWidthButtonParams(dp(8)))
         root.addView(chatCard, cardParams())
 
-        // Card 3: Voice Language
+        // Card 4: Voice Language
         val langCard = createCard()
-        langCard.addView(createSectionHeader("Voice Recognition Language"))
+        langCard.addView(createSectionHeader("Voice Language"))
         val radioGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
         val currentLang = prefs.getString(ChikuBrain.KEY_VOICE_LANG, "en-IN") ?: "en-IN"
         val rbHinglish = RadioButton(this).apply {
@@ -226,17 +311,17 @@ class MainActivity : AppCompatActivity() {
         radioGroup.setOnCheckedChangeListener { _, checkedId ->
             val selected = if (checkedId == rbHindi.id) "hi-IN" else "en-IN"
             prefs.edit().putString(ChikuBrain.KEY_VOICE_LANG, selected).apply()
-            ChikuOverlayService.instance?.refreshVoiceLanguage()
+            ChikuOverlayService.instance?.refreshVoiceSettings()
             Toast.makeText(this, "Voice language updated!", Toast.LENGTH_SHORT).show()
         }
         langCard.addView(radioGroup, fullWidthButtonParams(dp(6)))
         root.addView(langCard, cardParams())
 
-        // Card 4: Optional Gemini API Key
+        // Card 5: Gemini API Key (Enables Permanent Mic + Real AI Voice + Smart Control)
         val keyCard = createCard()
-        keyCard.addView(createSectionHeader("Optional: Gemini API Key (Full AI Chat)"))
+        keyCard.addView(createSectionHeader("Gemini API Key (Permanent Mic + Real Voice)"))
         val keyHint = TextView(this).apply {
-            text = "Bina key ke bhi Root/Offline Commands + Wikipedia/DuckDuckGo chalega. Full AI answers aur smart multi-step control ke liye Gemini API key save karo."
+            text = "API key save karne se 3 cheezein unlock hoti hain: Permanent always-on mic (bina beep), Real human-like AI voice, aur smart multi-step phone control."
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         }
@@ -255,9 +340,10 @@ class MainActivity : AppCompatActivity() {
             val k = keyInput.text.toString().trim()
             prefs.edit().putString(ChikuBrain.KEY_GEMINI_API, k).apply()
             ChikuBrain.clearHistory()
+            ChikuOverlayService.instance?.refreshVoiceSettings()
             Toast.makeText(
                 this,
-                if (k.isEmpty()) "Key cleared — Free Offline/Wiki mode active" else "Gemini Key Saved!",
+                if (k.isEmpty()) "Key cleared — Local HD fallback active" else "Gemini Key Saved! Permanent Mic + Real Voice ready!",
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -265,6 +351,7 @@ class MainActivity : AppCompatActivity() {
             keyInput.setText("")
             prefs.edit().remove(ChikuBrain.KEY_GEMINI_API).apply()
             ChikuBrain.clearHistory()
+            ChikuOverlayService.instance?.refreshVoiceSettings()
             Toast.makeText(this, "API Key Removed", Toast.LENGTH_SHORT).show()
         }
         keyBtnRow.addView(btnSaveKey, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
@@ -329,7 +416,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun testChikuVoice() {
-        val sample = "Hello Boss! Main Chiku hoon, ab meri awaaz aur talking animation dono chal rahe hain."
+        val sample = "Namaste Boss! Main Chiku hoon. Ab batao, meri ye nayi awaaz kaisi lag rahi hai?"
         val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
             Toast.makeText(this, "Media volume 0 hai Boss — volume badhao!", Toast.LENGTH_LONG).show()
@@ -342,15 +429,81 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        pendingTestSpeech = sample
+        val prefs = getSharedPreferences(ChikuBrain.PREFS_NAME, Context.MODE_PRIVATE)
+        val wantAi = prefs.getBoolean(ChikuBrain.KEY_AI_VOICE_ENABLED, true)
+        val hasKey = !prefs.getString(ChikuBrain.KEY_GEMINI_API, "").isNullOrBlank()
+
+        if (wantAi && hasKey) {
+            Toast.makeText(this, "Generating realistic AI voice...", Toast.LENGTH_SHORT).show()
+            activityScope.launch {
+                val wavBytes = ChikuBrain.synthesizeSpeechWav(this@MainActivity, sample)
+                if (isDestroyed || isFinishing) return@launch
+                if (wavBytes != null && playTestWav(wavBytes)) {
+                    return@launch
+                }
+                playLocalTestTts(sample)
+            }
+        } else {
+            playLocalTestTts(sample)
+        }
+    }
+
+    private fun playTestWav(wavBytes: ByteArray): Boolean {
+        return try {
+            releaseTestPlayer()
+            val f = File(cacheDir, "chiku_test_${System.currentTimeMillis()}.wav")
+            FileOutputStream(f).use { it.write(wavBytes) }
+            testWavFile = f
+            testMediaPlayer = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setDataSource(f.absolutePath)
+                setOnCompletionListener { releaseTestPlayer() }
+                setOnErrorListener { _, _, _ ->
+                    releaseTestPlayer()
+                    true
+                }
+                prepare()
+                start()
+            }
+            true
+        } catch (_: Exception) {
+            releaseTestPlayer()
+            false
+        }
+    }
+
+    private fun releaseTestPlayer() {
+        try {
+            testMediaPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            testMediaPlayer?.release()
+        } catch (_: Exception) {
+        }
+        testMediaPlayer = null
+        try {
+            testWavFile?.delete()
+        } catch (_: Exception) {
+        }
+        testWavFile = null
+    }
+
+    private fun playLocalTestTts(sample: String) {
+        pendingLocalTestSpeech = sample
         if (testTts == null) {
-            initLocalTestTts(useGoogleEngine = false)
+            initLocalTestTts(preferGoogleEngine = true)
         } else {
             speakLocalTestTts(sample)
         }
     }
 
-    private fun initLocalTestTts(useGoogleEngine: Boolean) {
+    private fun initLocalTestTts(preferGoogleEngine: Boolean) {
         try {
             testTts?.stop()
             testTts?.shutdown()
@@ -369,25 +522,41 @@ class MainActivity : AppCompatActivity() {
                     )
                 } catch (_: Exception) {
                 }
+                engine.setPitch(0.96f)
+                engine.setSpeechRate(0.94f)
                 val langPref = getSharedPreferences(ChikuBrain.PREFS_NAME, Context.MODE_PRIVATE)
                     .getString(ChikuBrain.KEY_VOICE_LANG, "en-IN") ?: "en-IN"
-                val locale = if (langPref == "hi-IN") Locale("hi", "IN") else Locale("en", "IN")
-                val res = engine.setLanguage(locale)
-                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    engine.language = Locale.getDefault()
+                val langCode = if (langPref == "hi-IN") "hi" else "en"
+                val bestVoice = try {
+                    engine.voices?.filter { it.locale?.language.equals(langCode, true) }
+                        ?.maxByOrNull { v ->
+                            var s = v.quality * 10
+                            if (v.locale?.country.equals("IN", true)) s += 250
+                            if (!v.isNetworkConnectionRequired && v.quality >= Voice.QUALITY_HIGH) s += 80
+                            s
+                        }
+                } catch (_: Exception) {
+                    null
                 }
-                engine.setPitch(1.10f)
-                engine.setSpeechRate(1.0f)
-                pendingTestSpeech?.let { speakLocalTestTts(it) }
-            } else if (!triedGoogleTestTts) {
-                triedGoogleTestTts = true
-                initLocalTestTts(useGoogleEngine = true)
+                if (bestVoice != null) {
+                    try {
+                        engine.voice = bestVoice
+                    } catch (_: Exception) {
+                        engine.language = Locale.Builder().setLanguage(langCode).setRegion("IN").build()
+                    }
+                } else {
+                    engine.language = Locale.Builder().setLanguage(langCode).setRegion("IN").build()
+                }
+                pendingLocalTestSpeech?.let { speakLocalTestTts(it) }
+            } else if (!triedDefaultTestTts) {
+                triedDefaultTestTts = true
+                initLocalTestTts(preferGoogleEngine = false)
             } else {
-                Toast.makeText(this, "Phone mein TTS engine nahi mila — Google TTS install karo!", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "TTS engine nahi mila — Google TTS install karo!", Toast.LENGTH_LONG).show()
             }
         }
         testTts = try {
-            if (useGoogleEngine) TextToSpeech(this, listener, "com.google.android.tts")
+            if (preferGoogleEngine) TextToSpeech(this, listener, "com.google.android.tts")
             else TextToSpeech(this, listener)
         } catch (_: Exception) {
             null
@@ -395,10 +564,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun speakLocalTestTts(text: String) {
-        pendingTestSpeech = null
+        pendingLocalTestSpeech = null
         try {
             testTts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "chiku_test_${System.currentTimeMillis()}")
-            Toast.makeText(this, "Testing phone TTS voice...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Testing HD phone voice...", Toast.LENGTH_SHORT).show()
         } catch (_: Exception) {
             Toast.makeText(this, "TTS speak failed!", Toast.LENGTH_SHORT).show()
         }
@@ -439,7 +608,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 startService(serviceIntent)
             }
-            Toast.makeText(this, "Chiku AI Live! Ab mic continuous ON rahega.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Chiku AI Live! Roaming + Permanent Mic ON.", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Toast.makeText(this, "Start failed: ${e.message}", Toast.LENGTH_LONG).show()
         }
@@ -515,6 +684,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         activityScope.cancel()
+        releaseTestPlayer()
         try {
             testTts?.stop()
             testTts?.shutdown()
