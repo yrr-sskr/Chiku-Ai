@@ -23,7 +23,7 @@
             <ImageView
                 android:layout_width="52dp"
                 android:layout_height="52dp"
-                android:src="@drawable/chiku_icon"
+                android:src="@android:mipmap/sym_def_app_icon"
                 android:contentDescription="Chiku AI Logo" />
 
             <LinearLayout
