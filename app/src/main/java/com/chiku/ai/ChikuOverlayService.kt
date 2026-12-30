@@ -1,11 +1,15 @@
 package com.chiku.ai
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -19,6 +23,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.ImageView
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,7 +44,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
 
     private lateinit var windowManager: WindowManager
     private lateinit var avatarView: ImageView
-    private lateinit var layoutParams: WindowManager.LayoutParams
+    private lateinit var overlayParams: WindowManager.LayoutParams
     private lateinit var screenCapture: ChikuScreenCapture
 
     private var tts: TextToSpeech? = null
@@ -55,11 +60,29 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         screenCapture = ChikuScreenCapture(this)
         tts = TextToSpeech(this, this)
 
-        startForeground(NOTIFICATION_ID, buildNotification())
+        startForegroundSafely()
         attachBorderlessAvatar()
         startRoamingLoop()
         startAlwaysOnVadLoop()
         startProactiveCheckInLoop()
+    }
+
+    private fun startForegroundSafely() {
+        val notification = buildNotification()
+        val hasMicPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPermission) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
     }
 
     override fun onInit(status: Int) {
@@ -76,7 +99,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        layoutParams = WindowManager.LayoutParams(
+        overlayParams = WindowManager.LayoutParams(
             dpToPx(132),
             dpToPx(132),
             overlayType,
@@ -91,7 +114,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
 
         avatarView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setBackgroundColor(Color.TRANSPARENT)
             runCatching {
                 assets.open("chiku_avatar.png").use { stream ->
                     setImageBitmap(BitmapFactory.decodeStream(stream))
@@ -105,19 +128,19 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             var startX = 0
             var startY = 0
 
-            setOnTouchListener { _, event ->
+            setOnTouchListener { view, event ->
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
                         downRawX = event.rawX
                         downRawY = event.rawY
-                        startX = layoutParams.x
-                        startY = layoutParams.y
+                        startX = overlayParams.x
+                        startY = overlayParams.y
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        layoutParams.x = (startX + (event.rawX - downRawX)).toInt()
-                        layoutParams.y = (startY + (event.rawY - downRawY)).toInt()
-                        windowManager.updateViewLayout(this, layoutParams)
+                        overlayParams.x = (startX + (event.rawX - downRawX)).toInt()
+                        overlayParams.y = (startY + (event.rawY - downRawY)).toInt()
+                        windowManager.updateViewLayout(view, overlayParams)
                         true
                     }
                     MotionEvent.ACTION_UP -> {
@@ -131,28 +154,35 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             }
         }
 
-        windowManager.addView(avatarView, layoutParams)
+        windowManager.addView(avatarView, overlayParams)
     }
 
     private fun startRoamingLoop() {
         roamJob = serviceScope.launch(Dispatchers.Main) {
             val metrics = resources.displayMetrics
-            val maxX = (metrics.widthPixels - avatarView.width.coerceAtLeast(132)).coerceAtLeast(0)
-            val maxY = (metrics.heightPixels - avatarView.height.coerceAtLeast(132)).coerceAtLeast(200)
+            val avatarSize = dpToPx(132)
+            val maxX = (metrics.widthPixels - avatarView.width.coerceAtLeast(avatarSize)).coerceAtLeast(0)
+            val maxY = (metrics.heightPixels - avatarView.height.coerceAtLeast(avatarSize)).coerceAtLeast(200)
 
             while (isActive) {
                 delay(Random.nextLong(2500L, 6000L))
                 if (isSpeaking) continue
-                val targetX = Random.nextInt(0, maxX + 1)
-                val targetY = Random.nextInt(120, maxY + 1)
-                layoutParams.x = targetX
-                layoutParams.y = targetY
-                runCatching { windowManager.updateViewLayout(avatarView, layoutParams) }
+                overlayParams.x = Random.nextInt(0, maxX + 1)
+                overlayParams.y = Random.nextInt(120, maxY + 1)
+                runCatching { windowManager.updateViewLayout(avatarView, overlayParams) }
             }
         }
     }
 
     private fun startAlwaysOnVadLoop() {
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
         vadJob = serviceScope.launch(Dispatchers.IO) {
             val sampleRate = 16000
             val minBuf = AudioRecord.getMinBufferSize(
@@ -173,7 +203,10 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             }.getOrNull() ?: return@launch
 
             val buffer = ShortArray(1024)
-            recorder.startRecording()
+            runCatching { recorder.startRecording() }.onFailure {
+                recorder.release()
+                return@launch
+            }
 
             try {
                 while (isActive) {
@@ -264,7 +297,9 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         serviceScope.cancel()
         screenCapture.releaseProjection()
         tts?.shutdown()
-        runCatching { windowManager.removeView(avatarView) }
+        if (::avatarView.isInitialized) {
+            runCatching { windowManager.removeView(avatarView) }
+        }
         super.onDestroy()
     }
 
