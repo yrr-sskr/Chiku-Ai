@@ -4,8 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
-import android.os.Build
-import android.os.Environment
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import java.io.File
@@ -17,7 +15,6 @@ object ChikuSystemAccess {
         val pkg = context.packageName
         val cmds = mutableListOf<String>()
 
-        // Sirf wahi permissions grant karo jo pehle se granted NAHI hain
         val runtimePerms = listOf(
             Manifest.permission.CAMERA,
             Manifest.permission.RECORD_AUDIO,
@@ -34,18 +31,9 @@ object ChikuSystemAccess {
             }
         }
 
-        // CRITICAL FIX: Agar MANAGE_EXTERNAL_STORAGE pehle se allow hai to dubara set mat karo
-        // warna Android running app ko "MANAGE_EXTERNAL_STORAGE changed" bolkar kill kar deta hai!
-        val hasAllFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            true
-        }
-        if (!hasAllFiles) {
-            cmds.add("appops set $pkg MANAGE_EXTERNAL_STORAGE allow")
-        }
+        // MANAGE_EXTERNAL_STORAGE yahan se permanently hata diya gaya hai
+        // kyunki ise touch karte hi Android running app ko kill kar deta hai.
 
-        // Overlay permission agar pehle se nahi hai tabhi set karo
         if (!Settings.canDrawOverlays(context)) {
             cmds.add("appops set $pkg SYSTEM_ALERT_WINDOW allow")
         }
@@ -57,7 +45,6 @@ object ChikuSystemAccess {
         return runSu(cmds.joinToString(" ; "))
     }
 
-    // Screen dekhne ke liye (bina baar-baar MediaProjection popup ke)
     fun captureScreenPng(): ByteArray? {
         return try {
             val process = ProcessBuilder("su", "-c", "screencap -p").start()
@@ -75,7 +62,6 @@ object ChikuSystemAccess {
         }
     }
 
-    // Files dekhne ke liye (internal storage root se)
     fun listFiles(path: String = "/sdcard"): List<String> {
         val dir = File(path)
         return try {
