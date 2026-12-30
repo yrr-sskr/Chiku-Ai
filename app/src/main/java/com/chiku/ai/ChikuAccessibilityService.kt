@@ -1,209 +1,264 @@
-package com.chiku.ai
+package com.chiku.ai // Apna exact package name yahan rakhna
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.Rect
-import android.os.Build
-import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
 class ChikuAccessibilityService : AccessibilityService() {
 
     companion object {
-        @Volatile
+        private const val TAG = "ChikuAccessibility"
         var instance: ChikuAccessibilityService? = null
             private set
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastScrollDirectionRight = true
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        Log.d(TAG, "ChikuAccessibilityService connected!")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Screen updates yahan se live track ho sakte hain
+        // Screen change events yahan future proactive checks ke liye listen kar sakte hain
     }
 
-    override fun onInterrupt() {}
+    override fun onInterrupt() {
+        Log.w(TAG, "ChikuAccessibilityService interrupted")
+    }
 
     override fun onDestroy() {
-        instance = null
         super.onDestroy()
+        if (instance == this) instance = null
     }
 
-    // Screen par kisi bhi text/app/button ka exact (X, Y) coordinate dhoondhta hai
-    fun findNodeCenter(targetText: String): Pair<Int, Int>? {
-        val root = rootInActiveWindow ?: return null
-        val query = targetText.trim().lowercase()
-        if (query.isEmpty()) return null
-        return searchRecursive(root, query)
+    private fun getScreenSize(): Pair<Int, Int> {
+        val dm: DisplayMetrics = resources.displayMetrics
+        return Pair(dm.widthPixels, dm.heightPixels)
     }
 
-    private fun searchRecursive(node: AccessibilityNodeInfo?, query: String): Pair<Int, Int>? {
-        if (node == null) return null
+    /**
+     * Horizontal swipe (Left <-> Right) apps aur home screens ke liye
+     */
+    fun swipeHorizontal(swipeToRightPage: Boolean, durationMs: Long = 220L, onDone: ((Boolean) -> Unit)? = null) {
+        val (w, h) = getScreenSize()
+        val y = h * 0.50f
+        // Next page (right side apps) dekhne ke liye finger right-to-left jayegi
+        val startX = if (swipeToRightPage) w * 0.85f else w * 0.15f
+        val endX = if (swipeToRightPage) w * 0.15f else w * 0.85f
 
-        val text = node.text?.toString()?.lowercase().orEmpty()
-        val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
-
-        if ((text.contains(query) || desc.contains(query)) && node.isVisibleToUser) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            if (rect.width() > 0 && rect.height() > 0) {
-                return Pair(rect.centerX(), rect.centerY())
-            }
-        }
-
-        for (i in 0 until node.childCount) {
-            val hit = searchRecursive(node.getChild(i), query)
-            if (hit != null) return hit
-        }
-        return null
+        dispatchSwipe(startX, y, endX, y, durationMs, onDone)
     }
 
-    // Screen ka saara visible text padhta hai (ChikuBrain ke liye)
-    fun readScreenText(): String {
-        val root = rootInActiveWindow ?: return ""
-        val sb = StringBuilder()
-        collectText(root, sb, 0)
-        return sb.toString().trim()
+    /**
+     * Vertical swipe (fallback ke liye agar koi app drawer vertical ho)
+     */
+    fun swipeVertical(scrollDown: Boolean, durationMs: Long = 220L, onDone: ((Boolean) -> Unit)? = null) {
+        val (w, h) = getScreenSize()
+        val x = w * 0.50f
+        val startY = if (scrollDown) h * 0.78f else h * 0.22f
+        val endY = if (scrollDown) h * 0.22f else h * 0.78f
+
+        dispatchSwipe(x, startY, x, endY, durationMs, onDone)
     }
 
-    private fun collectText(node: AccessibilityNodeInfo?, sb: StringBuilder, depth: Int) {
-        if (node == null || depth > 20 || sb.length > 4000) return
-        val t = node.text?.toString()?.trim().orEmpty()
-        val d = node.contentDescription?.toString()?.trim().orEmpty()
-        if (t.isNotEmpty()) sb.append(t).append('\n')
-        else if (d.isNotEmpty()) sb.append(d).append('\n')
-
-        for (i in 0 until node.childCount) {
-            collectText(node.getChild(i), sb, depth + 1)
-        }
-    }
-
-    // Screen scroll karne ke liye (Boolean overload — ChikuBrain line 827 ke liye)
-    fun scrollScreen(scrollDown: Boolean): Boolean {
-        return scrollScreen(if (scrollDown) "down" else "up")
-    }
-
-    // Screen scroll karne ke liye (String overload)
-    fun scrollScreen(direction: String = "down"): Boolean {
-        val metrics = resources.displayMetrics
-        val x = metrics.widthPixels * 0.5f
-        val startY: Float
-        val endY: Float
-
-        when (direction.trim().lowercase()) {
-            "up" -> {
-                startY = metrics.heightPixels * 0.30f
-                endY = metrics.heightPixels * 0.78f
-            }
-            else -> {
-                startY = metrics.heightPixels * 0.78f
-                endY = metrics.heightPixels * 0.30f
-            }
-        }
-
+    private fun dispatchSwipe(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long,
+        onDone: ((Boolean) -> Unit)?
+    ) {
         val path = Path().apply {
-            moveTo(x, startY)
-            lineTo(x, endY)
+            moveTo(startX, startY)
+            lineTo(endX, endY)
         }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 320))
-            .build()
-        return dispatchGesture(gesture, null, null)
-    }
+        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
 
-    // Kisi text/button ko dhoondh kar click karne ke liye
-    fun clickTextOnScreen(targetText: String): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val query = targetText.trim().lowercase()
-        if (query.isEmpty()) return false
+        mainHandler.post {
+            val dispatched = dispatchGesture(gesture, object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    onDone?.invoke(true)
+                }
 
-        val node = findNodeByText(root, query) ?: return false
-        var clickable: AccessibilityNodeInfo? = node
-        while (clickable != null && !clickable.isClickable) {
-            clickable = clickable.parent
-        }
-        if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            return true
-        }
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    onDone?.invoke(false)
+                }
+            }, mainHandler)
 
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        return if (rect.width() > 0 && rect.height() > 0) {
-            performTap(rect.centerX().toFloat(), rect.centerY().toFloat())
-        } else {
-            false
+            if (!dispatched) {
+                onDone?.invoke(false)
+            }
         }
     }
 
-    private fun findNodeByText(node: AccessibilityNodeInfo?, query: String): AccessibilityNodeInfo? {
-        if (node == null) return null
-        val text = node.text?.toString()?.lowercase().orEmpty()
-        val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
-        if ((text.contains(query) || desc.contains(query)) && node.isVisibleToUser) {
-            return node
+    /**
+     * Smart Search + Self-Correcting Loop:
+     * 1. Current screen par app/text dhoondho
+     * 2. Na mile to Left-Right horizontal swipe karo
+     * 3. Agar screen content change na ho (end aa gaya), to direction flip karo
+     * 4. Milte hi click kar do
+     */
+    fun findAndClickAppSmart(
+        targetText: String,
+        maxSwipes: Int = 6,
+        attempt: Int = 0,
+        onResult: (Boolean) -> Unit
+    ) {
+        val root = rootInActiveWindow
+        if (root == null) {
+            onResult(false)
+            return
         }
-        for (i in 0 until node.childCount) {
-            val found = findNodeByText(node.getChild(i), query)
+
+        // Step 1: Current screen check karo
+        val matchedNode = findNodeByTextOrDesc(root, targetText)
+        if (matchedNode != null) {
+            val clicked = clickNodeOrParent(matchedNode)
+            if (clicked) {
+                onResult(true)
+                return
+            }
+        }
+
+        if (attempt >= maxSwipes) {
+            onResult(false)
+            return
+        }
+
+        // Screen snapshot signature (check karne ke liye ki swipe se screen badli ya nahi)
+        val beforeSignature = getScreenSignature(root)
+
+        // Step 2: Horizontal swipe pehle (tumhare launcher ke liye)
+        swipeHorizontal(lastScrollDirectionRight) { _ ->
+            mainHandler.postDelayed({
+                val newRoot = rootInActiveWindow
+                val afterSignature = if (newRoot != null) getScreenSignature(newRoot) else ""
+
+                // Step 3: Self-correcting — agar screen nahi badli to direction flip karo
+                if (afterSignature == beforeSignature) {
+                    lastScrollDirectionRight = !lastScrollDirectionRight
+                    Log.d(TAG, "Screen end reached, flipping scroll direction to right=$lastScrollDirectionRight")
+                }
+
+                findAndClickAppSmart(targetText, maxSwipes, attempt + 1, onResult)
+            }, 420L)
+        }
+    }
+
+    private fun findNodeByTextOrDesc(root: AccessibilityNodeInfo?, query: String): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val q = query.trim().lowercase()
+
+        val text = root.text?.toString()?.lowercase() ?: ""
+        val desc = root.contentDescription?.toString()?.lowercase() ?: ""
+        if (text.contains(q) || desc.contains(q)) {
+            return root
+        }
+
+        for (i in 0 until root.childCount) {
+            val found = findNodeByTextOrDesc(root.getChild(i), q)
             if (found != null) return found
         }
         return null
     }
 
-    // Active input box mein text type karne ke liye
-    fun typeTextOnScreen(text: String): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val editable = findFocusedEditable(root) ?: return false
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+    private fun clickNodeOrParent(node: AccessibilityNodeInfo?): Boolean {
+        var current = node
+        var depth = 0
+        while (current != null && depth < 5) {
+            if (current.isClickable) {
+                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            current = current.parent
+            depth++
         }
-        return editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        return node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
     }
 
-    private fun findFocusedEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
-        if (node.isEditable && node.isFocused) return node
+    private fun getScreenSignature(root: AccessibilityNodeInfo?): String {
+        if (root == null) return ""
+        val sb = StringBuilder()
+        collectLabels(root, sb, 0)
+        return sb.toString()
+    }
+
+    private fun collectLabels(node: AccessibilityNodeInfo?, sb: StringBuilder, depth: Int) {
+        if (node == null || depth > 4 || sb.length > 300) return
+        node.text?.let { if (it.isNotBlank()) sb.append(it).append('|') }
+        node.contentDescription?.let { if (it.isNotBlank()) sb.append(it).append('|') }
         for (i in 0 until node.childCount) {
-            val found = findFocusedEditable(node.getChild(i))
-            if (found != null) return found
-        }
-        return if (node.isEditable && node.isVisibleToUser) node else null
-    }
-
-    // System global actions (ChikuBrain ke liye — Boolean return karte hain)
-    fun performHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
-    fun performBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
-    fun performRecents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
-    fun performNotifications(): Boolean = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
-    fun performQuickSettings(): Boolean = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-    fun performSplitScreen(): Boolean = performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
-    fun performPowerDialog(): Boolean = performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
-
-    fun performScreenshot(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
-        } else {
-            false
+            collectLabels(node.getChild(i), sb, depth + 1)
         }
     }
 
-    fun performLockScreen(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
-        } else {
-            false
+    /**
+     * Spatial Awareness:
+     * Screen ke saare visible buttons/text/icons ke bounds scan karke
+     * aisa khali (x, y) spot return karta hai jahan Chiku baith sake.
+     */
+    fun findEmptySpot(avatarWidth: Int = 180, avatarHeight: Int = 180): Pair<Int, Int> {
+        val (screenW, screenH) = getScreenSize()
+        val root = rootInActiveWindow ?: return Pair(screenW - avatarWidth - 32, screenH / 3)
+
+        val occupiedRects = mutableListOf<Rect>()
+        collectOccupiedBounds(root, occupiedRects, screenW, screenH)
+
+        // Screen ke safe grid zones (edges ke paas zyada natural lagta hai)
+        val topMargin = (screenH * 0.10f).toInt()
+        val bottomMargin = (screenH * 0.85f).toInt()
+        val stepX = (avatarWidth * 0.7f).toInt().coerceAtLeast(60)
+        val stepY = (avatarHeight * 0.7f).toInt().coerceAtLeast(60)
+
+        val candidate = Rect()
+        // Right side se check karte hue clean empty jagah dhoondho
+        var y = topMargin
+        while (y + avatarHeight < bottomMargin) {
+            var x = screenW - avatarWidth - 20
+            while (x >= 20) {
+                candidate.set(x, y, x + avatarWidth, y + avatarHeight)
+                val collides = occupiedRects.any { Rect.intersects(it, candidate) }
+                if (!collides) {
+                    return Pair(x, y)
+                }
+                x -= stepX
+            }
+            y += stepY
         }
+
+        // Agar screen poori bhari ho to safe corner default
+        return Pair(screenW - avatarWidth - 24, (screenH * 0.22f).toInt())
     }
 
-    // Backup non-root tap
-    fun performTap(x: Float, y: Float): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
-            .build()
-        return dispatchGesture(gesture, null, null)
+    private fun collectOccupiedBounds(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<Rect>,
+        screenW: Int,
+        screenH: Int
+    ) {
+        if (node == null) return
+        if (node.isVisibleToUser && (node.isClickable || !node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank())) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            // Poore screen ke background container ko ignore karo
+            val tooLarge = r.width() > screenW * 0.85 && r.height() > screenH * 0.85
+            if (!r.isEmpty && !tooLarge) {
+                out.add(r)
+            }
+        }
+        for (i in 0 until node.childCount) {
+            collectOccupiedBounds(node.getChild(i), out, screenW, screenH)
+        }
     }
 }
