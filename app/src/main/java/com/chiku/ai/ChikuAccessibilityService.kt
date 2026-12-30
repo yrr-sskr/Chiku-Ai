@@ -261,4 +261,22 @@ class ChikuAccessibilityService : AccessibilityService() {
             collectOccupiedBounds(node.getChild(i), out, screenW, screenH)
         }
     }
+
+    fun findNodeCenter(targetText: String): Pair<Int, Int>? {
+        val root = rootInActiveWindow ?: return null
+        val node = findNodeByTextOrDesc(root, targetText) ?: return null
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.isEmpty) return null
+        return Pair(rect.centerX(), rect.centerY())
+    }
+
+    fun performTap(x: Float, y: Float) {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0, 60L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        mainHandler.post {
+            dispatchGesture(gesture, null, null)
+        }
+    }
 }
