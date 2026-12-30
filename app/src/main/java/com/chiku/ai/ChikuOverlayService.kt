@@ -209,6 +209,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         initLocalTts(preferGoogleEngine = true)
 
         mainHandler.postDelayed({
+            if (isServiceDestroyed) return@postDelayed
             val greeting = "Hello Boss! Chiku live hai, ab main apni marzi se ghoomungi aur permanent sun rahi hoon."
             lastSpokenReply = greeting
             speakOut(greeting)
@@ -216,7 +217,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             if (roamingEnabled) {
                 scheduleNextRoam(2800L)
             }
-        }, 300L)
+        }, 800L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -382,11 +383,15 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
         }
 
-        try {
-            windowManager.addView(rootContainer, params)
-        } catch (_: Exception) {
-            stopSelf()
-        }
+        // BadTokenException se bachne ke liye 500ms delay ke baad overlay add karo
+        mainHandler.postDelayed({
+            if (isServiceDestroyed) return@postDelayed
+            try {
+                windowManager.addView(rootContainer, params)
+            } catch (_: Exception) {
+                stopSelf()
+            }
+        }, 500L)
     }
 
     private fun scheduleNextRoam(delayMs: Long) {
