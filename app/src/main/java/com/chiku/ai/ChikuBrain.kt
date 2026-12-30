@@ -11,6 +11,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -22,6 +23,8 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -31,12 +34,17 @@ object ChikuBrain {
     const val PREFS_NAME = "chiku_prefs"
     const val KEY_GEMINI_API = "gemini_api_key"
     const val KEY_VOICE_LANG = "voice_language"
+    const val KEY_AI_VOICE_ENABLED = "ai_voice_enabled"
+    const val KEY_AI_VOICE_NAME = "ai_voice_name"
+    const val KEY_ROAMING_ENABLED = "roaming_enabled"
 
     private const val GEMINI_MODEL = "gemini-3.5-flash-lite"
+    private const val GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
     private const val MAX_HISTORY_PAIRS = 4
     private const val USER_AGENT = "ChikuAI/1.0 (Android Assistant)"
     private const val REBOOT_CONFIRM_WINDOW_MS = 30_000L
 
+    private val allowedVoices = setOf("Aoede", "Kore", "Leda", "Zephyr")
     private val historyLock = Any()
     private val conversationHistory = mutableListOf<Pair<String, String>>()
     private val actionTagRegex = Regex("\\[ACTION:([A-Z_]+)(?:\\|([^\\]]*))?\\]")
@@ -54,6 +62,246 @@ object ChikuBrain {
     fun clearHistory() {
         synchronized(historyLock) {
             conversationHistory.clear()
+        }
+    }
+
+    /** Wraps raw little-endian 16-bit mono PCM bytes with a standard 44-byte RIFF/WAVE header. */
+    fun wrapPcmAsWav(pcmBytes: ByteArray, sampleRate: Int): ByteArray {
+        val dataSize = pcmBytes.size
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(36 + dataSize)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16) // PCM chunk size
+            putShort(1) // AudioFormat 1 = PCM
+            putShort(1) // Mono
+            putInt(sampleRate)
+            putInt(sampleRate * 2) // ByteRate = sampleRate * channels * bytesPerSample
+            putShort(2) // BlockAlign
+            putShort(16) // BitsPerSample
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataSize)
+        }.array()
+        return header + pcmBytes
+    }
+
+    private fun isWavBytes(bytes: ByteArray): Boolean {
+        return bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte()
+    }
+
+    /** Transcribes a short 16kHz WAV clip from the permanent AudioRecord mic using Gemini Flash-Lite. */
+    suspend fun transcribeAudio(context: Context, wavBytes: ByteArray): String? = withContext(Dispatchers.IO) {
+        if (wavBytes.size < 4000) return@withContext null
+        val apiKey = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_GEMINI_API, "")
+            ?.trim()
+            .orEmpty()
+        if (apiKey.isEmpty()) return@withContext null
+
+        var conn: HttpURLConnection? = null
+        return@withContext try {
+            val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent?key=$encodedKey"
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 6000
+                readTimeout = 10000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+
+            val b64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+            val voiceLang = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_VOICE_LANG, "en-IN") ?: "en-IN"
+            val langHint = if (voiceLang == "hi-IN") {
+                "Prefer natural Hindi (Devanagari) or Hinglish as spoken."
+            } else {
+                "Write Hindi words in Roman Hinglish or English as naturally spoken."
+            }
+
+            val prompt = "Transcribe the exact spoken words in this audio clip. $langHint " +
+                "Output ONLY the spoken text verbatim with no extra commentary. " +
+                "If the clip is silence, background noise, breathing, cough, or unclear noise with no real speech, output exactly: NONE"
+
+            val parts = JSONArray().apply {
+                put(JSONObject().put("text", prompt))
+                put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject().apply {
+                            put("mimeType", "audio/wav")
+                            put("data", b64Audio)
+                        }
+                    )
+                )
+            }
+
+            val body = JSONObject().apply {
+                put("contents", JSONArray().put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", parts)
+                }))
+                put("generationConfig", JSONObject().apply {
+                    put("maxOutputTokens", 128)
+                    put("temperature", 0.0)
+                })
+            }
+
+            OutputStreamWriter(conn.outputStream, "UTF-8").use { writer ->
+                writer.write(body.toString())
+                writer.flush()
+            }
+
+            if (conn.responseCode !in 200..299) return@withContext null
+            val responseText = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
+            val json = JSONObject(responseText)
+            val resParts = json.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts") ?: return@withContext null
+
+            var transcript = ""
+            for (i in 0 until resParts.length()) {
+                val p = resParts.optJSONObject(i) ?: continue
+                if (p.optBoolean("thought", false)) continue
+                val txt = p.optString("text", "").trim()
+                if (txt.isNotEmpty()) {
+                    transcript = txt
+                    break
+                }
+            }
+
+            val cleaned = transcript.replace(Regex("^[\"'`]+|[\"'`]+$"), "").trim()
+            val upper = cleaned.uppercase(Locale.US)
+            if (cleaned.length < 2 || upper == "NONE" || upper == "[SILENCE]" || upper == "SILENCE" || upper == "NO SPEECH") {
+                null
+            } else {
+                cleaned
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /** Generates realistic human-like WAV speech via Gemini 3.8 Flash-Lite TTS (returns null to fall back cleanly). */
+    suspend fun synthesizeSpeechWav(context: Context, rawText: String): ByteArray? = withContext(Dispatchers.IO) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val useAiVoice = prefs.getBoolean(KEY_AI_VOICE_ENABLED, true)
+        if (!useAiVoice) return@withContext null
+
+        val apiKey = prefs.getString(KEY_GEMINI_API, "")?.trim().orEmpty()
+        if (apiKey.isEmpty()) return@withContext null
+
+        val savedVoice = prefs.getString(KEY_AI_VOICE_NAME, "Aoede") ?: "Aoede"
+        val voiceName = if (savedVoice in allowedVoices) savedVoice else "Aoede"
+
+        val speechText = rawText
+            .replace(Regex("[^\\p{L}\\p{N}\\p{M}\\s.,!?':;/%-]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (speechText.isEmpty()) return@withContext null
+
+        // First attempt with natural style metadata; if HTTP 400 occurs, retry cleanly without metadata
+        val attempt1 = callGeminiTts(apiKey, speechText, voiceName, includeStyle = true)
+        if (attempt1.bytes != null) return@withContext attempt1.bytes
+        if (attempt1.httpCode == 400) {
+            return@withContext callGeminiTts(apiKey, speechText, voiceName, includeStyle = false).bytes
+        }
+        null
+    }
+
+    private data class TtsAttempt(val bytes: ByteArray?, val httpCode: Int)
+
+    private fun callGeminiTts(
+        apiKey: String,
+        speechText: String,
+        voiceName: String,
+        includeStyle: Boolean
+    ): TtsAttempt {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_TTS_MODEL:generateContent?key=$encodedKey"
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 6000
+                readTimeout = 10000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+
+            val partObj = JSONObject().apply {
+                put("text", speechText)
+                if (includeStyle) {
+                    put(
+                        "speech_metadata",
+                        JSONObject().put(
+                            "style",
+                            "warm, soft, natural young Indian woman speaking casually and realistically"
+                        )
+                    )
+                }
+            }
+
+            val body = JSONObject().apply {
+                put("contents", JSONArray().put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().put(partObj))
+                }))
+                put("generationConfig", JSONObject().apply {
+                    put("responseModalities", JSONArray().put("AUDIO"))
+                    put("speechConfig", JSONObject().put(
+                        "voiceConfig",
+                        JSONObject().put(
+                            "prebuiltVoiceConfig",
+                            JSONObject().put("voiceName", voiceName)
+                        )
+                    ))
+                })
+            }
+
+            OutputStreamWriter(conn.outputStream, "UTF-8").use { writer ->
+                writer.write(body.toString())
+                writer.flush()
+            }
+
+            val code = conn.responseCode
+            if (code !in 200..299) return TtsAttempt(null, code)
+
+            val responseText = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
+            val json = JSONObject(responseText)
+            val parts = json.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts") ?: return TtsAttempt(null, code)
+
+            var audioB64: String? = null
+            for (i in 0 until parts.length()) {
+                val p = parts.optJSONObject(i) ?: continue
+                val data = p.optJSONObject("inlineData")?.optString("data", "").orEmpty()
+                if (data.isNotEmpty()) {
+                    audioB64 = data
+                    break
+                }
+            }
+            if (audioB64.isNullOrEmpty()) return TtsAttempt(null, code)
+
+            val decoded = Base64.decode(audioB64, Base64.DEFAULT)
+            if (decoded.isEmpty()) return TtsAttempt(null, code)
+
+            val wavBytes = if (isWavBytes(decoded)) decoded else wrapPcmAsWav(decoded, 24_000)
+            TtsAttempt(wavBytes, code)
+        } catch (_: Exception) {
+            TtsAttempt(null, -1)
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -1126,7 +1374,7 @@ object ChikuBrain {
             lower.contains("kaise ho") || lower.contains("kaisi ho") || lower.contains("kya haal") || lower.contains("how are you") ->
                 "Main ekdum mast hoon Boss! Tum batao, kaise ho?"
             lower.contains("kya kar rahi") || lower.contains("what are you doing") ->
-                "Tumhari screen par wait kar rahi hoon Boss! Koi kaam ho toh bolo."
+                "Tumhari screen par ghoom rahi hoon Boss! Koi kaam ho toh bolo."
             lower.contains("tumhara naam") || lower.contains("your name") || lower.contains("who are you") || lower.contains("tum kaun ho") ->
                 "Mera naam Chiku AI hai—tumhari personal floating AI assistant!"
             lower.contains("kisne banaya") || lower.contains("who made you") ->
@@ -1175,9 +1423,9 @@ object ChikuBrain {
                 put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
             })
 
-            val systemPrompt = "You are Chiku, a smart, cute Android floating AI assistant with Hybrid Root + Accessibility phone control. " +
-                "Reply briefly (1-2 short sentences) in the user's language (natural Hinglish if user speaks Hinglish/Hindi). " +
-                "No markdown (*, #, bullets) because replies are spoken aloud.\n" +
+            val systemPrompt = "You are Chiku, a smart, warm, natural young Indian woman acting as a floating Android AI assistant with Hybrid Root + Accessibility phone control. " +
+                "Reply briefly (1-2 short natural sentences) in the user's language (casual Hinglish if Hinglish/Hindi). " +
+                "No markdown (*, #, bullets) and no emojis because replies are spoken aloud in a realistic voice.\n" +
                 "When the user wants a phone action, prefix your reply with exact tags:\n" +
                 "[ACTION:OPEN_APP|app name]\n" +
                 "[ACTION:CLOSE_APP|app name]\n" +
