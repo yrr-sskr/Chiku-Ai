@@ -82,7 +82,12 @@ class ChikuAccessibilityService : AccessibilityService() {
         }
     }
 
-    // Screen scroll karne ke liye (ChikuBrain ke liye)
+    // Screen scroll karne ke liye (Boolean overload — ChikuBrain line 827 ke liye)
+    fun scrollScreen(scrollDown: Boolean): Boolean {
+        return scrollScreen(if (scrollDown) "down" else "up")
+    }
+
+    // Screen scroll karne ke liye (String overload)
     fun scrollScreen(direction: String = "down"): Boolean {
         val metrics = resources.displayMetrics
         val x = metrics.widthPixels * 0.5f
@@ -165,7 +170,6 @@ class ChikuAccessibilityService : AccessibilityService() {
             val found = findFocusedEditable(node.getChild(i))
             if (found != null) return found
         }
-        // Fallback: koi bhi visible editable field
         return if (node.isEditable && node.isVisibleToUser) node else null
     }
 
