@@ -78,13 +78,12 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         private const val LISTENING_WATCHDOG_MS = 12_000L
         private const val PROACTIVE_IDLE_MS = 25_000L
 
-        // 144Hz-Level Ultra-Fast & Instant-Trigger Mic Tuning (20ms frames)
         private const val SAMPLE_RATE = 16_000
         private const val FRAME_SAMPLES = 320
         private const val FRAME_BYTES = FRAME_SAMPLES * 2
         private const val PRE_ROLL_FRAMES = 10
         private const val START_TRIGGER_FRAMES = 1
-        private const val END_SILENCE_FRAMES = 6 // ~120ms fast cutoff
+        private const val END_SILENCE_FRAMES = 6
         private const val MIN_VOICED_FRAMES = 2
         private const val MAX_UTTERANCE_FRAMES = 160
     }
@@ -252,7 +251,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         return START_STICKY
     }
 
-    // UPGRADED: Pehle Horizontal (Left <-> Right) scroll karegi, fir fallback vertical
     fun scrollAndClickTarget(targetName: String) {
         if (isServiceDestroyed || isExecutingAction) return
         isExecutingAction = true
@@ -285,7 +283,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                         val x = (w * 0.50f).toInt()
                         val startY = (h * 0.72f).toInt()
                         val endY = (h * 0.30f).toInt()
-                        moveAvatarSmoothly(x - overlayW / 2, startY - overlayH / 2, 220L)
+                        moveAvatarSmoothly(x - overlayH / 2, 220L)
                         delay(240L)
                         moveAvatarSmoothly(x - overlayW / 2, endY - overlayH / 2, 280L)
                         ChikuSystemAccess.swipeScreen(x, startY, x, endY, 280)
@@ -521,14 +519,21 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
         }
 
-        mainHandler.postDelayed({
-            if (isServiceDestroyed) return@postDelayed
-            try {
-                windowManager.addView(rootContainer, params)
-            } catch (_: Exception) {
-                stopSelf()
+        val attachOverlayTask = object : Runnable {
+            override fun run() {
+                if (isServiceDestroyed) return
+                try {
+                    windowManager.addView(rootContainer, params)
+                } catch (e: WindowManager.BadTokenException) {
+                    mainHandler.removeCallbacks(this)
+                    mainHandler.postDelayed(this, 150L)
+                } catch (e: Exception) {
+                    Log.e("ChikuOverlay", "Failed to add overlay: ${e.message}")
+                    stopSelf()
+                }
             }
-        }, 300L)
+        }
+        mainHandler.postDelayed(attachOverlayTask, 250L)
     }
 
     private fun scheduleNextRoam(delayMs: Long) {
@@ -1241,7 +1246,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     tts?.setPitch(1.22f)
                     tts?.setSpeechRate(1.10f)
                     avatarView.animate().rotationY(if (facingLeft) 160f else 20f).setDuration(180).withEndAction {
-                        avatarView.animate().rotationY(if (facingLeft) 180f else 0f).setDuration(180).start()
+                        avatarView.animate().rotationY(if (facingLeft) 160f else 0f).setDuration(180).start()
                     }.start()
                 }
                 ChikuMood.CARING -> {
@@ -1263,7 +1268,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    // Spatial Awareness: Screen par khali jagah dhoondh kar wahan jaake baithna
     private fun moveToEmptySpotAndSit() {
         val acc = ChikuAccessibilityService.instance ?: return
         val overlayW = dp(144)
