@@ -40,57 +40,26 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
         const val KEY_ROAMING_ENABLED = "roaming_enabled"
         const val KEY_GEMINI_API = "gemini_api_key"
         const val KEY_VOICE_LANG = "voice_lang"
-        private const val MAX_HISTORY_TURNS = 6
+        private const val MAX_HISTORY_TURNS = 4
 
-        // Complete Gemini API model fallback chain (fastest & latest first)
         private val GEMINI_MODELS = listOf(
-            // Gemini 3.8 series
-            "gemini-3.8-flash",
-            "gemini-3.8-flash-lite",
-            "gemini-3.8-pro",
-            // Gemini 3.0 series
-            "gemini-3.0-flash",
-            "gemini-3.0-pro",
-            // Gemini 2.5 series
             "gemini-2.5-flash",
-            "gemini-2.5-flash-latest",
-            "gemini-2.5-flash-preview-05-20",
-            "gemini-2.5-flash-preview-04-17",
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-flash-lite-preview-06-17",
-            "gemini-2.5-pro",
-            "gemini-2.5-pro-latest",
-            "gemini-2.5-pro-exp-03-25",
-            "gemini-2.5-pro-preview-05-06",
-            "gemini-2.5-pro-preview-03-25",
-            // Gemini 2.0 series
             "gemini-2.0-flash",
-            "gemini-2.0-flash-001",
-            "gemini-2.0-flash-exp",
-            "gemini-2.0-flash-lite",
-            "gemini-2.0-flash-lite-001",
-            "gemini-2.0-flash-lite-preview-02-05",
-            "gemini-2.0-flash-thinking-exp",
-            "gemini-2.0-flash-thinking-exp-01-21",
-            "gemini-2.0-pro-exp",
-            "gemini-2.0-pro-exp-02-05",
-            // Gemini 1.5 series
             "gemini-1.5-flash",
-            "gemini-1.5-flash-latest",
-            "gemini-1.5-flash-002",
-            "gemini-1.5-flash-001",
-            "gemini-1.5-flash-8b",
-            "gemini-1.5-flash-8b-latest",
-            "gemini-1.5-flash-8b-001",
-            "gemini-1.5-pro",
-            "gemini-1.5-pro-latest",
-            "gemini-1.5-pro-002",
-            "gemini-1.5-pro-001",
-            // Gemini 1.0 / Legacy & Gemma fallbacks
-            "gemini-1.0-pro",
-            "gemini-1.0-pro-latest",
-            "gemini-pro"
+            "gemini-1.5-pro"
         )
+
+        @Volatile
+        private var cachedWorkingModel: String? = null
+
+        private fun getOrderedModels(): List<String> {
+            val cached = cachedWorkingModel
+            return if (cached != null && GEMINI_MODELS.contains(cached)) {
+                listOf(cached) + GEMINI_MODELS.filter { it != cached }
+            } else {
+                GEMINI_MODELS
+            }
+        }
 
         private fun getActiveApiKey(context: Context, fallbackKey: String = ""): String {
             val saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -157,19 +126,19 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                 "contents", JSONArray().put(
                     JSONObject().put(
                         "parts", JSONArray()
-                            .put(JSONObject().put("text", "Transcribe this audio accurately in Hinglish or Hindi/English. Output ONLY the spoken text. If silent or unclear, output empty string."))
+                            .put(JSONObject().put("text", "Transcribe in Hinglish/Hindi/English. ONLY spoken text. Empty if silent."))
                             .put(JSONObject().put("inlineData", JSONObject().put("mimeType", "audio/wav").put("data", base64Audio)))
                     )
                 )
             )
 
-            for (model in GEMINI_MODELS) {
+            for (model in getOrderedModels()) {
                 try {
                     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key")
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
-                        connectTimeout = 8000
-                        readTimeout = 15000
+                        connectTimeout = 4000
+                        readTimeout = 8000
                         setRequestProperty("Content-Type", "application/json")
                         doOutput = true
                     }
@@ -177,14 +146,14 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                     val code = conn.responseCode
                     val response = readStreamSafely(conn)
                     if (code !in 200..299) {
-                        Log.e(TAG, "transcribeAudio [$model] HTTP $code: $response")
+                        Log.e(TAG, "transcribeAudio [$model] HTTP $code")
                         continue
                     }
+                    cachedWorkingModel = model
                     val text = JSONObject(response).optJSONArray("candidates")?.optJSONObject(0)
                         ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
                         ?.optString("text")?.trim().orEmpty()
                     if (text.isNotEmpty()) {
-                        Log.d(TAG, "transcribeAudio success with $model")
                         return text
                     }
                 } catch (e: Exception) {
@@ -205,21 +174,28 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                         JSONArray().put(
                             JSONObject().put(
                                 "text",
-                                "Tum Chiku AI ho — fast, smart, sweet aur natural Hinglish mein 1-2 short sentences mein jawab do."
+                                "Tum Chiku AI ho — ultra-fast, sweet, natural Hinglish mein 1 short sentence mein jawab do."
                             )
                         )
                     )
                 )
                 put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        put("temperature", 0.6)
+                        put("maxOutputTokens", 70)
+                    }
+                )
             }
 
-            for (model in GEMINI_MODELS) {
+            for (model in getOrderedModels()) {
                 try {
                     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key")
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
-                        connectTimeout = 8000
-                        readTimeout = 15000
+                        connectTimeout = 4000
+                        readTimeout = 8000
                         setRequestProperty("Content-Type", "application/json")
                         doOutput = true
                     }
@@ -227,14 +203,14 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                     val code = conn.responseCode
                     val response = readStreamSafely(conn)
                     if (code !in 200..299) {
-                        Log.e(TAG, "processQuery [$model] HTTP $code: $response")
+                        Log.e(TAG, "processQuery [$model] HTTP $code")
                         continue
                     }
+                    cachedWorkingModel = model
                     val text = JSONObject(response).optJSONArray("candidates")?.optJSONObject(0)
                         ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
                         ?.optString("text")?.trim().orEmpty()
                     if (text.isNotEmpty()) {
-                        Log.d(TAG, "processQuery success with $model")
                         return text
                     }
                 } catch (e: Exception) {
@@ -274,7 +250,6 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                     installedAppsCache.clear()
                     installedAppsCache.putAll(tempMap)
                 }
-                Log.d(TAG, "Indexed ${tempMap.size} installed apps.")
             } catch (e: Exception) {
                 Log.e(TAG, "Error indexing apps: ${e.message}")
             }
@@ -286,12 +261,12 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
 
         if (lower.contains("right scroll") || lower.contains("aage scroll") || lower.contains("next page")) {
             ChikuAccessibilityService.instance?.swipeHorizontal(swipeToRightPage = true)
-            onDone(BrainReply("Le bhai, right swipe kar diya!", ChikuMood.HAPPY, true))
+            onDone(BrainReply("Right swipe done!", ChikuMood.HAPPY, true))
             return true
         }
         if (lower.contains("left scroll") || lower.contains("peeche scroll") || lower.contains("previous page")) {
             ChikuAccessibilityService.instance?.swipeHorizontal(swipeToRightPage = false)
-            onDone(BrainReply("Ye lo, left swipe kar diya!", ChikuMood.HAPPY, true))
+            onDone(BrainReply("Left swipe done!", ChikuMood.HAPPY, true))
             return true
         }
 
@@ -322,12 +297,8 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
 
                 val service = ChikuAccessibilityService.instance
                 if (service != null) {
-                    onDone(BrainReply("Ek second, screen par $cleanedQuery dhoondh rahi hoon...", ChikuMood.CURIOUS, true))
-                    service.findAndClickAppSmart(cleanedQuery) { found ->
-                        if (!found) {
-                            Log.d(TAG, "Smart search could not find $cleanedQuery on screen")
-                        }
-                    }
+                    onDone(BrainReply("$cleanedQuery dhoondh rahi hoon...", ChikuMood.CURIOUS, true))
+                    service.findAndClickAppSmart(cleanedQuery) { }
                     return true
                 }
             }
@@ -369,7 +340,7 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
 
             val payload = buildGeminiPayload(userText)
 
-            for (model in GEMINI_MODELS) {
+            for (model in getOrderedModels()) {
                 val fullReply = StringBuilder()
                 val pendingChunk = StringBuilder()
 
@@ -378,8 +349,8 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                         "https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse&key=$activeKey"
                     val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
-                        connectTimeout = 8000
-                        readTimeout = 20000
+                        connectTimeout = 4000
+                        readTimeout = 10000
                         setRequestProperty("Content-Type", "application/json")
                         doOutput = true
                     }
@@ -388,10 +359,11 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
 
                     val code = conn.responseCode
                     if (code !in 200..299) {
-                        val errText = readStreamSafely(conn)
-                        Log.e(TAG, "Streaming [$model] HTTP $code: $errText")
+                        Log.e(TAG, "Streaming [$model] HTTP $code")
                         continue
                     }
+
+                    cachedWorkingModel = model
 
                     BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
                         var line: String?
@@ -407,15 +379,13 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                                 pendingChunk.append(chunkText)
 
                                 if (pendingChunk.any { it == '.' || it == '?' || it == '!' || it == ',' || it == '।' } ||
-                                    pendingChunk.length >= 28
+                                    pendingChunk.length >= 14
                                 ) {
                                     val emit = pendingChunk.toString().trim()
                                     pendingChunk.clear()
-                                    if (emit.isNotEmpty()) {
-                                        val cleanEmit = stripMoodTag(emit)
-                                        if (cleanEmit.isNotEmpty()) {
-                                            mainHandler.post { onChunk(cleanEmit) }
-                                        }
+                                    val cleanEmit = stripMoodTag(emit)
+                                    if (cleanEmit.isNotEmpty()) {
+                                        mainHandler.post { onChunk(cleanEmit) }
                                     }
                                 }
                             }
@@ -433,7 +403,6 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                     if (rawText.isNotEmpty()) {
                         val detectedMood = detectMood(rawText)
                         val cleanText = stripMoodTag(rawText).ifEmpty { "Haan bhai, sun rahi hoon!" }
-                        Log.d(TAG, "Streaming success with $model")
                         saveHistoryTurn(userText, cleanText)
                         mainHandler.post {
                             onComplete(BrainReply(cleanText, detectedMood, false))
@@ -445,7 +414,6 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                 }
             }
 
-            // Final non-streaming fallback across all models
             val fallbackReply = processQuery(context, userText)
             saveHistoryTurn(userText, fallbackReply)
             mainHandler.post {
@@ -467,11 +435,9 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
 
     private fun buildGeminiPayload(userText: String): JSONObject {
         val systemPrompt = """
-            Tum Chiku AI ho — ek pyaari, samajhdaar, natural insaan jaisi companion.
-            Hamesha chhote, fast aur natural Hinglish mein jawab do (1-2 short sentences max).
-            Robotic mat lagna, dost ki tarah baat karo.
-            Har jawab ki shuruat mein ek mood tag zaroor lagao inmein se koi ek:
-            [HAPPY], [FUNNY], [CARING], [CURIOUS], [EXCITED], [CALM]
+            Tum Chiku AI ho — ultra-fast, pyaari, natural companion.
+            Hamesha 1 short sentence mein natural Hinglish mein jawab do.
+            Shuruat mein mood tag lagao: [HAPPY], [FUNNY], [CARING], [CURIOUS], [EXCITED], [CALM]
         """.trimIndent()
 
         val contents = JSONArray()
@@ -496,8 +462,8 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
             put(
                 "generationConfig",
                 JSONObject().apply {
-                    put("temperature", 0.7)
-                    put("maxOutputTokens", 120)
+                    put("temperature", 0.6)
+                    put("maxOutputTokens", 70)
                 }
             )
         }
