@@ -18,11 +18,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaPlayer
 import android.media.MediaRecorder
@@ -46,7 +44,6 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -81,22 +78,21 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         private const val GOOGLE_TTS_PKG = "com.google.android.tts"
         private const val LISTENING_WATCHDOG_MS = 18_000L
 
-        // Permanent AudioRecord Mic (16 kHz mono 16-bit PCM = 40ms frames)
+        // Permanent AudioRecord Mic (Fast response tuning)
         private const val SAMPLE_RATE = 16_000
         private const val FRAME_SAMPLES = 640 // 40ms
         private const val FRAME_BYTES = FRAME_SAMPLES * 2
-        private const val PRE_ROLL_FRAMES = 10 // 400ms before speech starts
-        private const val START_TRIGGER_FRAMES = 2 // 80ms debounce
-        private const val END_SILENCE_FRAMES = 22 // ~880ms trailing silence
-        private const val MIN_VOICED_FRAMES = 6 // >= 240ms real voice
-        private const val MAX_UTTERANCE_FRAMES = 250 // 10s max clip
+        private const val PRE_ROLL_FRAMES = 6       // 240ms before speech starts
+        private const val START_TRIGGER_FRAMES = 1  // 40ms instant trigger
+        private const val END_SILENCE_FRAMES = 11   // ~440ms trailing silence
+        private const val MIN_VOICED_FRAMES = 4     // >= 160ms real voice
+        private const val MAX_UTTERANCE_FRAMES = 180 // 7.2s max clip
     }
 
     private lateinit var windowManager: WindowManager
     private lateinit var rootContainer: LinearLayout
     private lateinit var bubbleView: TextView
     private lateinit var waveContainer: LinearLayout
-    private val waveBars = mutableListOf<View>()
     private lateinit var avatarStage: FrameLayout
     private lateinit var auraView: View
     private lateinit var avatarView: ImageView
@@ -116,7 +112,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
     private var talkBitmap: Bitmap? = null
     private var isMouthOpen = false
 
-    // Shared volatile state flags
     @Volatile private var continuousMicEnabled = true
     @Volatile private var roamingEnabled = true
     @Volatile private var isDragging = false
@@ -128,16 +123,13 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
     @Volatile private var isServiceDestroyed = false
     @Volatile private var postSpeechCooldownUntilMs = 0L
 
-    // Permanent AudioRecord Mic state (ZERO beep, ZERO chalu-band!)
     private val permanentMicRunning = AtomicBoolean(false)
     private var permanentMicThread: Thread? = null
     private var audioRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
 
-    // Fallback SpeechRecognizer (used only when no Gemini API key is saved)
     private var speechRecognizer: SpeechRecognizer? = null
 
-    // Voice output (Gemini 3.8 HD AI Voice via MediaPlayer + Upgraded Natural Google TTS fallback)
     private val speechGeneration = AtomicInteger(0)
     private var mediaPlayer: MediaPlayer? = null
     private var activeTempAudioFile: File? = null
@@ -149,10 +141,8 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
     private var lastSpokenReply: String =
         "Hello Boss! Main Chiku hoon, ab main screen par ghoom bhi rahi hoon aur real voice mein bol bhi sakti hoon!"
 
-    private var lastRmsUpdateMs = 0L
     private var facingLeft = false
 
-    // Runnables
     private val nextRoamRunnable = Runnable {
         if (!isServiceDestroyed && roamingEnabled && !isDragging && !isChatOpen && !isSpeaking) {
             performNextRoamStep()
@@ -172,7 +162,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             !isSpeaking && !isProcessingQuery && !isChatOpen
         ) {
             stopFallbackRecognizerOnly()
-            scheduleFallbackRecognizer(450L)
+            scheduleFallbackRecognizer(350L)
         }
     }
 
@@ -193,7 +183,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                 avatarView.setImageBitmap(if (isMouthOpen) openBmp else closedBmp)
             }
 
-            mainHandler.postDelayed(this, Random.nextLong(115L, 175L))
+            mainHandler.postDelayed(this, Random.nextLong(90L, 140L))
         }
     }
 
@@ -216,13 +206,12 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         mainHandler.postDelayed({
             val greeting = "Hello Boss! Chiku live hai, ab main apni marzi se ghoomungi aur permanent sun rahi hoon."
             lastSpokenReply = greeting
-            showBubble(greeting, Color.parseColor("#38BDF8"))
             speakOut(greeting)
             startListeningEngine()
             if (roamingEnabled) {
                 scheduleNextRoam(2800L)
             }
-        }, 350L)
+        }, 300L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -241,7 +230,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         mainHandler.post {
             if (isServiceDestroyed) return@post
             lastSpokenReply = message
-            showBubble(message, Color.parseColor("#22D3EE"))
             speakOut(message)
         }
     }
@@ -256,10 +244,9 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     startPermanentAudioRecordMic()
                 } else if (!hasGeminiKey() && permanentMicRunning.get()) {
                     stopPermanentMic()
-                    scheduleFallbackRecognizer(350L)
+                    scheduleFallbackRecognizer(300L)
                 }
             }
-            updateMicVisual()
         }
     }
 
@@ -268,7 +255,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             if (isServiceDestroyed) return@post
             val prefs = getSharedPreferences(ChikuBrain.PREFS_NAME, Context.MODE_PRIVATE)
             roamingEnabled = prefs.getBoolean(ChikuBrain.KEY_ROAMING_ENABLED, true)
-            updateRoamVisual()
             if (roamingEnabled && !isDragging && !isChatOpen && !isSpeaking) {
                 scheduleNextRoam(600L)
             } else {
@@ -331,31 +317,22 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             setBackgroundColor(Color.TRANSPARENT)
         }
 
-        // 1. Speech Bubble (Hidden — sirf girl sprite dikhegi)
-        bubbleView = TextView(this).apply {
-            text = ""
+        // Hidden UI views (screen par sirf girl sprite dikhegi)
+        bubbleView = TextView(this).apply { visibility = View.GONE }
+        waveContainer = LinearLayout(this).apply { visibility = View.GONE }
+        auraView = View(this).apply { visibility = View.GONE }
+        micBtn = TextView(this).apply { visibility = View.GONE }
+        roamBtn = TextView(this).apply { visibility = View.GONE }
+        chatRow = LinearLayout(this).apply { visibility = View.GONE }
+        chatInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = EditorInfo.IME_ACTION_SEND
             visibility = View.GONE
         }
 
-        // 2. Live Equalizer Wave Bar (Hidden)
-        waveContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-        }
-
-        // 3. Avatar Stage (Pure transparent girl sprite, no aura)
         avatarStage = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
         }
-
-        auraView = View(this).apply {
-            visibility = View.GONE
-        }
-        avatarStage.addView(
-            auraView,
-            FrameLayout.LayoutParams(dp(140), dp(140), Gravity.CENTER)
-        )
 
         avatarView = ImageView(this).apply {
             val bmp = idleBitmap
@@ -379,16 +356,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         }
 
         rootContainer.addView(avatarStage, LinearLayout.LayoutParams(dp(144), dp(176)))
-
-        // 4. Hidden Control Pill references (logic safe, UI invisible)
-        micBtn = TextView(this).apply { visibility = View.GONE }
-        roamBtn = TextView(this).apply { visibility = View.GONE }
-        chatRow = LinearLayout(this).apply { visibility = View.GONE }
-        chatInput = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            imeOptions = EditorInfo.IME_ACTION_SEND
-            visibility = View.GONE
-        }
 
         val layoutFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -415,31 +382,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {
             stopSelf()
         }
-    }
-
-    private fun createBubbleBackground(strokeColor: Int) = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(16).toFloat()
-        setColor(Color.parseColor("#E60B1528"))
-        setStroke(dp(1), strokeColor)
-    }
-
-    private fun createMicPillBackground(bgHex: String) = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(16).toFloat()
-        setColor(Color.parseColor(bgHex))
-    }
-
-    private fun createRadialAura(centerHex: String) = GradientDrawable().apply {
-        gradientType = GradientDrawable.RADIAL_GRADIENT
-        gradientRadius = dp(72).toFloat()
-        colors = intArrayOf(Color.parseColor(centerHex), Color.TRANSPARENT)
-    }
-
-    // ---------- AUTONOMOUS FREE ROAMING AROUND THE SCREEN ----------
-
-    private fun updateRoamVisual() {
-        // Hidden in sprite-only mode
     }
 
     private fun scheduleNextRoam(delayMs: Long) {
@@ -574,13 +516,12 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                             v.performClick()
                             if (isSpeaking) {
                                 stopSpeakingOnly()
-                                postSpeechCooldownUntilMs = System.currentTimeMillis() + 200L
+                                postSpeechCooldownUntilMs = System.currentTimeMillis() + 180L
                             }
                             if (!continuousMicEnabled) {
                                 continuousMicEnabled = true
                                 startListeningEngine()
                             }
-                            updateMicVisual()
                         }
                         if (roamingEnabled && !isChatOpen && !isSpeaking) {
                             scheduleNextRoam(if (wasDrag) 3200L else 1800L)
@@ -615,20 +556,20 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         stopTalkingAnimation()
 
         val bounceY = ObjectAnimator.ofFloat(avatarView, "translationY", 0f, -dp(6).toFloat()).apply {
-            duration = 210L
+            duration = 200L
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.REVERSE
             interpolator = AccelerateDecelerateInterpolator()
             start()
         }
         val talkScaleY = ObjectAnimator.ofFloat(avatarView, "scaleY", 0.985f, 1.045f).apply {
-            duration = 210L
+            duration = 200L
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.REVERSE
             start()
         }
         val talkScaleX = ObjectAnimator.ofFloat(avatarView, "scaleX", 1.01f, 0.99f).apply {
-            duration = 210L
+            duration = 200L
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.REVERSE
             start()
@@ -653,14 +594,11 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    // ---------- PERMANENT ALWAYS-ON MIC (ZERO BEEP, ZERO CHALU-BAND!) ----------
-
     private fun startListeningEngine() {
         if (isServiceDestroyed || !continuousMicEnabled) return
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             continuousMicEnabled = false
-            updateMicVisual()
             return
         }
 
@@ -669,7 +607,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             startPermanentAudioRecordMic()
         } else {
             stopPermanentMic()
-            scheduleFallbackRecognizer(250L)
+            scheduleFallbackRecognizer(200L)
         }
     }
 
@@ -731,13 +669,12 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                 record?.release()
             } catch (_: Exception) {
             }
-            scheduleFallbackRecognizer(500L)
+            scheduleFallbackRecognizer(450L)
             return
         }
 
         audioRecord = record
         permanentMicRunning.set(true)
-        updateMicVisual()
 
         permanentMicThread = Thread {
             val frameBuf = ByteArray(FRAME_BYTES)
@@ -761,7 +698,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
 
                 if (readCount <= 0) {
                     try {
-                        Thread.sleep(60L)
+                        Thread.sleep(15L)
                     } catch (_: InterruptedException) {
                         break
                     }
@@ -918,8 +855,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         audioRecord = null
     }
 
-    // ---------- FALLBACK SPEECH RECOGNIZER (ONLY WHEN NO GEMINI API KEY) ----------
-
     private fun scheduleFallbackRecognizer(delayMs: Long) {
         if (isServiceDestroyed || !continuousMicEnabled || hasGeminiKey() ||
             isSpeaking || isProcessingQuery || isChatOpen
@@ -957,13 +892,13 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                             mainHandler.removeCallbacks(listeningWatchdogRunnable)
                             if (!continuousMicEnabled || hasGeminiKey() || isSpeaking || isProcessingQuery || isChatOpen || isServiceDestroyed) return
                             val retry = when (error) {
-                                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 450L
-                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1100L
+                                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 350L
+                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 900L
                                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                                     continuousMicEnabled = false
                                     return
                                 }
-                                else -> 1200L
+                                else -> 1000L
                             }
                             scheduleFallbackRecognizer(retry)
                         }
@@ -972,7 +907,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                             mainHandler.removeCallbacks(listeningWatchdogRunnable)
                             val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
                             if (!spoken.isNullOrEmpty()) handleUserPrompt(spoken)
-                            else scheduleFallbackRecognizer(450L)
+                            else scheduleFallbackRecognizer(350L)
                         }
                         override fun onPartialResults(partialResults: Bundle?) {
                             val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
@@ -993,15 +928,15 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, voiceLang)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
                 }
                 speechRecognizer?.startListening(intent)
                 resetListeningWatchdog()
             } catch (_: Exception) {
                 isListening = false
-                scheduleFallbackRecognizer(1200L)
+                scheduleFallbackRecognizer(1000L)
             }
         }
     }
@@ -1022,12 +957,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         speechRecognizer = null
     }
 
-    private fun updateMicVisual() {
-        // Hidden in sprite-only mode
-    }
-
-    // ---------- QUERY & REALISTIC HUMAN VOICE (GEMINI 3.8 TTS + LOCAL HD FALLBACK) ----------
-
     private fun handleUserPrompt(prompt: String) {
         isProcessingQuery = true
         mainHandler.removeCallbacks(restartFallbackRecognizerRunnable)
@@ -1047,10 +976,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             lastSpokenReply = reply
             speakOut(reply)
         }
-    }
-
-    private fun showBubble(text: String, borderColor: Int = Color.parseColor("#38BDF8")) {
-        // Hidden in sprite-only mode
     }
 
     private fun speakOut(rawText: String) {
@@ -1078,7 +1003,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         }
 
         isSpeaking = true
-        updateMicVisual()
         startTalkingAnimation()
 
         val prefs = getSharedPreferences(ChikuBrain.PREFS_NAME, Context.MODE_PRIVATE)
@@ -1218,7 +1142,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     mainHandler.post {
                         if (!isServiceDestroyed) {
                             isSpeaking = true
-                            updateMicVisual()
                             startTalkingAnimation()
                         }
                     }
@@ -1304,19 +1227,17 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         }
         isSpeaking = false
         stopTalkingAnimation()
-        updateMicVisual()
     }
 
     private fun finishSpeakingAndResume() {
         if (isServiceDestroyed) return
         mainHandler.removeCallbacks(speechWatchdogRunnable)
         isSpeaking = false
-        postSpeechCooldownUntilMs = System.currentTimeMillis() + 450L
+        postSpeechCooldownUntilMs = System.currentTimeMillis() + 180L
         stopTalkingAnimation()
-        updateMicVisual()
 
         if (continuousMicEnabled && !hasGeminiKey() && !isProcessingQuery && !isChatOpen) {
-            scheduleFallbackRecognizer(420L)
+            scheduleFallbackRecognizer(300L)
         }
         if (roamingEnabled && !isDragging && !isChatOpen) {
             scheduleNextRoam(1400L)
