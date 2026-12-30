@@ -142,6 +142,8 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
     private var lastSpokenReply: String = "Hello Boss! Chiku live hai!"
 
     private var facingLeft = false
+    private lateinit var chikuBrainInstance: ChikuBrain
+    private var isFirstChunkOfReply = true
 
     private val proactiveLines = listOf(
         "Oye Boss, bilkul shant ho gaye? Sab theek hai na?",
@@ -228,6 +230,9 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         attachDragAndTapListener()
         startIdleAnimations()
         initLocalTts(preferGoogleEngine = true)
+
+        val savedKey = prefs.getString(ChikuBrain.KEY_GEMINI_API, "")?.trim().orEmpty()
+        chikuBrainInstance = ChikuBrain(this, savedKey)
 
         mainHandler.postDelayed({
             if (isServiceDestroyed) return@postDelayed
@@ -1093,6 +1098,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
     private fun handleUserPrompt(prompt: String) {
         lastInteractionTimeMs = System.currentTimeMillis()
         isProcessingQuery = true
+        isFirstChunkOfReply = true
         mainHandler.removeCallbacks(restartFallbackRecognizerRunnable)
         mainHandler.removeCallbacks(listeningWatchdogRunnable)
         stopFallbackRecognizerOnly()
@@ -1100,25 +1106,46 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         val lower = prompt.lowercase().trim()
         val openTarget = extractOpenTarget(lower)
 
-        serviceScope.launch(Dispatchers.IO) {
-            if (openTarget != null) {
+        if (openTarget != null) {
+            serviceScope.launch(Dispatchers.IO) {
                 mainHandler.post { speakOut("Chaliye, $openTarget khol rahi hoon!") }
                 scrollAndClickTarget(openTarget)
                 isProcessingQuery = false
-                return@launch
             }
+            return
+        }
 
-            val reply = try {
-                ChikuBrain.processQuery(this@ChikuOverlayService, prompt)
-            } catch (_: Exception) {
-                "Phir se bolo Boss!"
-            } finally {
-                isProcessingQuery = false
+        if (hasGeminiKey() && ::chikuBrainInstance.isInitialized) {
+            chikuBrainInstance.askStreaming(
+                userText = prompt,
+                onChunk = { chunk ->
+                    if (!isServiceDestroyed && chunk.isNotBlank()) {
+                        speakChunkFast(chunk, flushQueue = isFirstChunkOfReply)
+                        isFirstChunkOfReply = false
+                    }
+                },
+                onComplete = { reply ->
+                    isProcessingQuery = false
+                    applyMoodVoiceAndKinetic(reply.mood)
+                    if (reply.actionTaken) {
+                        speakOut(reply.text)
+                        mainHandler.postDelayed({ moveToEmptySpotAndSit() }, 1000L)
+                    }
+                }
+            )
+        } else {
+            serviceScope.launch(Dispatchers.IO) {
+                val reply = try {
+                    ChikuBrain.processQuery(this@ChikuOverlayService, prompt)
+                } catch (_: Exception) {
+                    "Phir se bolo Boss!"
+                } finally {
+                    isProcessingQuery = false
+                }
+                if (isServiceDestroyed) return@launch
+                lastSpokenReply = reply
+                mainHandler.post { speakOut(reply) }
             }
-
-            if (isServiceDestroyed) return@launch
-            lastSpokenReply = reply
-            mainHandler.post { speakOut(reply) }
         }
     }
 
@@ -1163,6 +1190,86 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         startTalkingAnimation()
 
         speakWithNaturalLocalTts(speechText, myGen)
+    }
+
+    private fun speakChunkFast(rawChunk: String, flushQueue: Boolean) {
+        val clean = rawChunk
+            .replace(Regex("[^\\p{L}\\p{N}\\p{M}\\s.,!?':;/%-]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isEmpty() || isServiceDestroyed) return
+
+        val engine = tts ?: return
+        if (!ttsReady) return
+
+        if (flushQueue) {
+            speechGeneration.incrementAndGet()
+            pauseRoaming()
+            isSpeaking = true
+            startTalkingAnimation()
+        }
+
+        val mode = if (flushQueue) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        val uid = "chiku_stream_${System.currentTimeMillis()}"
+        engine.speak(clean, mode, null, uid)
+
+        mainHandler.removeCallbacks(speechWatchdogRunnable)
+        mainHandler.postDelayed(speechWatchdogRunnable, 10_000L)
+    }
+
+    private fun applyMoodVoiceAndKinetic(mood: ChikuMood) {
+        mainHandler.post {
+            if (isServiceDestroyed || !::avatarView.isInitialized) return@post
+            when (mood) {
+                ChikuMood.HAPPY -> {
+                    tts?.setPitch(1.24f)
+                    tts?.setSpeechRate(1.12f)
+                    avatarView.animate().rotation(10f).setDuration(140).withEndAction {
+                        avatarView.animate().rotation(-10f).setDuration(140).withEndAction {
+                            avatarView.animate().rotation(0f).setDuration(140).start()
+                        }.start()
+                    }.start()
+                }
+                ChikuMood.EXCITED -> {
+                    tts?.setPitch(1.28f)
+                    tts?.setSpeechRate(1.16f)
+                    avatarView.animate().translationY(-dp(14).toFloat()).setDuration(160).withEndAction {
+                        avatarView.animate().translationY(0f).setDuration(160).start()
+                    }.start()
+                }
+                ChikuMood.FUNNY -> {
+                    tts?.setPitch(1.22f)
+                    tts?.setSpeechRate(1.10f)
+                    avatarView.animate().rotationY(if (facingLeft) 160f else 20f).setDuration(180).withEndAction {
+                        avatarView.animate().rotationY(if (facingLeft) 180f else 0f).setDuration(180).start()
+                    }.start()
+                }
+                ChikuMood.CARING -> {
+                    tts?.setPitch(1.12f)
+                    tts?.setSpeechRate(1.02f)
+                }
+                ChikuMood.CURIOUS -> {
+                    tts?.setPitch(1.20f)
+                    tts?.setSpeechRate(1.06f)
+                    avatarView.animate().rotation(-8f).setDuration(200).withEndAction {
+                        avatarView.animate().rotation(0f).setDuration(200).start()
+                    }.start()
+                }
+                ChikuMood.CALM -> {
+                    tts?.setPitch(1.16f)
+                    tts?.setSpeechRate(1.06f)
+                }
+            }
+        }
+    }
+
+    // Spatial Awareness: Screen par khali jagah dhoondh kar wahan jaake baithna
+    private fun moveToEmptySpotAndSit() {
+        val acc = ChikuAccessibilityService.instance ?: return
+        val overlayW = dp(144)
+        val overlayH = dp(176)
+        val (tx, ty) = acc.findEmptySpot(overlayW, overlayH)
+        moveAvatarSmoothly(tx, ty, 520L)
     }
 
     private fun releaseMediaPlayerOnly() {
@@ -1224,8 +1331,8 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                 )
             } catch (_: Exception) {
             }
-            engine.setPitch(1.18f) // Sweet female-like tone
-            engine.setSpeechRate(1.10f) // Fast natural reply speed
+            engine.setPitch(1.18f)
+            engine.setSpeechRate(1.10f)
             applyNaturalLocalTtsVoice(engine, forceHindi = false)
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
