@@ -41,7 +41,70 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
         const val KEY_GEMINI_API = "gemini_api_key"
         const val KEY_VOICE_LANG = "voice_lang"
         private const val MAX_HISTORY_TURNS = 6
-        private const val FAST_MODEL = "gemini-2.0-flash"
+
+        // Complete Gemini API model fallback chain (fastest & latest first)
+        private val GEMINI_MODELS = listOf(
+            // Gemini 3.8 series
+            "gemini-3.8-flash",
+            "gemini-3.8-flash-lite",
+            "gemini-3.8-pro",
+            // Gemini 3.0 series
+            "gemini-3.0-flash",
+            "gemini-3.0-pro",
+            // Gemini 2.5 series
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-latest",
+            "gemini-2.5-flash-preview-05-20",
+            "gemini-2.5-flash-preview-04-17",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash-lite-preview-06-17",
+            "gemini-2.5-pro",
+            "gemini-2.5-pro-latest",
+            "gemini-2.5-pro-exp-03-25",
+            "gemini-2.5-pro-preview-05-06",
+            "gemini-2.5-pro-preview-03-25",
+            // Gemini 2.0 series
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-001",
+            "gemini-2.0-flash-exp",
+            "gemini-2.0-flash-lite",
+            "gemini-2.0-flash-lite-001",
+            "gemini-2.0-flash-lite-preview-02-05",
+            "gemini-2.0-flash-thinking-exp",
+            "gemini-2.0-flash-thinking-exp-01-21",
+            "gemini-2.0-pro-exp",
+            "gemini-2.0-pro-exp-02-05",
+            // Gemini 1.5 series
+            "gemini-1.5-flash",
+            "gemini-1.5-flash-latest",
+            "gemini-1.5-flash-002",
+            "gemini-1.5-flash-001",
+            "gemini-1.5-flash-8b",
+            "gemini-1.5-flash-8b-latest",
+            "gemini-1.5-flash-8b-001",
+            "gemini-1.5-pro",
+            "gemini-1.5-pro-latest",
+            "gemini-1.5-pro-002",
+            "gemini-1.5-pro-001",
+            // Gemini 1.0 / Legacy & Gemma fallbacks
+            "gemini-1.0-pro",
+            "gemini-1.0-pro-latest",
+            "gemini-pro"
+        )
+
+        private fun getActiveApiKey(context: Context, fallbackKey: String = ""): String {
+            val saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_GEMINI_API, "")
+                ?.trim()
+                .orEmpty()
+            return saved.ifEmpty { fallbackKey.trim() }
+        }
+
+        private fun readStreamSafely(conn: HttpURLConnection): String {
+            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+            if (stream == null) return ""
+            return BufferedReader(InputStreamReader(stream)).use { it.readText() }
+        }
 
         fun wrapPcmAsWav(pcmData: ByteArray, sampleRate: Int): ByteArray {
             val channels = 1
@@ -84,65 +147,101 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
         }
 
         fun transcribeAudio(context: Context, wavBytes: ByteArray): String? {
-            val apiKey = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_GEMINI_API, "")?.trim().orEmpty()
-            if (apiKey.isEmpty()) return null
-            return try {
-                val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$FAST_MODEL:generateContent?key=$apiKey")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 5000
-                    readTimeout = 10000
-                    setRequestProperty("Content-Type", "application/json")
-                    doOutput = true
-                }
-                val body = JSONObject().put(
-                    "contents", JSONArray().put(
-                        JSONObject().put(
-                            "parts", JSONArray()
-                                .put(JSONObject().put("text", "Transcribe this audio accurately in Hinglish or Hindi/English. Output ONLY the spoken text."))
-                                .put(JSONObject().put("inlineData", JSONObject().put("mimeType", "audio/wav").put("data", base64Audio)))
-                        )
+            val key = getActiveApiKey(context)
+            if (key.isEmpty()) {
+                Log.e(TAG, "transcribeAudio: API key is empty")
+                return null
+            }
+            val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+            val body = JSONObject().put(
+                "contents", JSONArray().put(
+                    JSONObject().put(
+                        "parts", JSONArray()
+                            .put(JSONObject().put("text", "Transcribe this audio accurately in Hinglish or Hindi/English. Output ONLY the spoken text. If silent or unclear, output empty string."))
+                            .put(JSONObject().put("inlineData", JSONObject().put("mimeType", "audio/wav").put("data", base64Audio)))
                     )
                 )
-                OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
-                val response = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
-                JSONObject(response).optJSONArray("candidates")?.getJSONObject(0)
-                    ?.optJSONObject("content")?.optJSONArray("parts")?.getJSONObject(0)
-                    ?.optString("text")?.trim()?.takeIf { it.isNotEmpty() }
-            } catch (e: Exception) {
-                Log.e(TAG, "transcribeAudio error: ${e.message}")
-                null
+            )
+
+            for (model in GEMINI_MODELS) {
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 8000
+                        readTimeout = 15000
+                        setRequestProperty("Content-Type", "application/json")
+                        doOutput = true
+                    }
+                    OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+                    val code = conn.responseCode
+                    val response = readStreamSafely(conn)
+                    if (code !in 200..299) {
+                        Log.e(TAG, "transcribeAudio [$model] HTTP $code: $response")
+                        continue
+                    }
+                    val text = JSONObject(response).optJSONArray("candidates")?.optJSONObject(0)
+                        ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
+                        ?.optString("text")?.trim().orEmpty()
+                    if (text.isNotEmpty()) {
+                        Log.d(TAG, "transcribeAudio success with $model")
+                        return text
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "transcribeAudio [$model] error: ${e.message}")
+                }
             }
+            return null
         }
 
         fun processQuery(context: Context, prompt: String): String {
-            val apiKey = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_GEMINI_API, "")?.trim().orEmpty()
-            if (apiKey.isEmpty()) return "Boss, pehle Settings mein Gemini API key daal do."
-            return try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$FAST_MODEL:generateContent?key=$apiKey")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 5000
-                    readTimeout = 10000
-                    setRequestProperty("Content-Type", "application/json")
-                    doOutput = true
-                }
-                val body = JSONObject().apply {
-                    put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "Tum Chiku AI ho — fast, smart, sweet aur natural Hinglish mein 1-2 short sentences mein jawab do."))))
-                    put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
-                }
-                OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
-                val response = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
-                JSONObject(response).optJSONArray("candidates")?.getJSONObject(0)
-                    ?.optJSONObject("content")?.optJSONArray("parts")?.getJSONObject(0)
-                    ?.optString("text")?.trim().orEmpty().ifEmpty { "Haan Boss, sun rahi hoon!" }
-            } catch (e: Exception) {
-                Log.e(TAG, "processQuery error: ${e.message}")
-                "Thoda network slow hai, ek baar phir bolo."
+            val key = getActiveApiKey(context)
+            if (key.isEmpty()) return "Boss, pehle Settings mein Gemini API key daal do."
+            val body = JSONObject().apply {
+                put(
+                    "system_instruction",
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(
+                            JSONObject().put(
+                                "text",
+                                "Tum Chiku AI ho — fast, smart, sweet aur natural Hinglish mein 1-2 short sentences mein jawab do."
+                            )
+                        )
+                    )
+                )
+                put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
             }
+
+            for (model in GEMINI_MODELS) {
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 8000
+                        readTimeout = 15000
+                        setRequestProperty("Content-Type", "application/json")
+                        doOutput = true
+                    }
+                    OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+                    val code = conn.responseCode
+                    val response = readStreamSafely(conn)
+                    if (code !in 200..299) {
+                        Log.e(TAG, "processQuery [$model] HTTP $code: $response")
+                        continue
+                    }
+                    val text = JSONObject(response).optJSONArray("candidates")?.optJSONObject(0)
+                        ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
+                        ?.optString("text")?.trim().orEmpty()
+                    if (text.isNotEmpty()) {
+                        Log.d(TAG, "processQuery success with $model")
+                        return text
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "processQuery [$model] error: ${e.message}")
+                }
+            }
+            return "API error aaya hai, key ya internet check karo Boss."
         }
     }
 
@@ -258,74 +357,100 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
         }
 
         executor.execute {
-            val fullReply = StringBuilder()
-            val pendingChunk = StringBuilder()
-
-            try {
-                val urlStr =
-                    "https://generativelanguage.googleapis.com/v1beta/models/$FAST_MODEL:streamGenerateContent?alt=sse&key=$apiKey"
-                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 5000
-                    readTimeout = 15000
-                    setRequestProperty("Content-Type", "application/json")
-                    doOutput = true
+            val activeKey = getActiveApiKey(context, apiKey)
+            if (activeKey.isEmpty()) {
+                val msg = "Boss, pehle Gemini API key save kar do."
+                mainHandler.post {
+                    onChunk(msg)
+                    onComplete(BrainReply(msg, ChikuMood.CARING, false))
                 }
+                return@execute
+            }
 
-                val payload = buildGeminiPayload(userText)
-                OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
+            val payload = buildGeminiPayload(userText)
 
-                BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        val trimmed = line?.trim() ?: continue
-                        if (!trimmed.startsWith("data:")) continue
-                        val jsonPart = trimmed.removePrefix("data:").trim()
-                        if (jsonPart.isEmpty() || jsonPart == "[DONE]") continue
+            for (model in GEMINI_MODELS) {
+                val fullReply = StringBuilder()
+                val pendingChunk = StringBuilder()
 
-                        val chunkText = extractTextFromStreamJson(jsonPart)
-                        if (chunkText.isNotEmpty()) {
-                            fullReply.append(chunkText)
-                            pendingChunk.append(chunkText)
+                try {
+                    val urlStr =
+                        "https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse&key=$activeKey"
+                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 8000
+                        readTimeout = 20000
+                        setRequestProperty("Content-Type", "application/json")
+                        doOutput = true
+                    }
 
-                            if (pendingChunk.any { it == '.' || it == '?' || it == '!' || it == ',' || it == '।' } ||
-                                pendingChunk.length >= 28
-                            ) {
-                                val emit = pendingChunk.toString().trim()
-                                pendingChunk.clear()
-                                if (emit.isNotEmpty()) {
-                                    val cleanEmit = stripMoodTag(emit)
-                                    if (cleanEmit.isNotEmpty()) {
-                                        mainHandler.post { onChunk(cleanEmit) }
+                    OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
+
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        val errText = readStreamSafely(conn)
+                        Log.e(TAG, "Streaming [$model] HTTP $code: $errText")
+                        continue
+                    }
+
+                    BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            val trimmed = line?.trim() ?: continue
+                            if (!trimmed.startsWith("data:")) continue
+                            val jsonPart = trimmed.removePrefix("data:").trim()
+                            if (jsonPart.isEmpty() || jsonPart == "[DONE]") continue
+
+                            val chunkText = extractTextFromStreamJson(jsonPart)
+                            if (chunkText.isNotEmpty()) {
+                                fullReply.append(chunkText)
+                                pendingChunk.append(chunkText)
+
+                                if (pendingChunk.any { it == '.' || it == '?' || it == '!' || it == ',' || it == '।' } ||
+                                    pendingChunk.length >= 28
+                                ) {
+                                    val emit = pendingChunk.toString().trim()
+                                    pendingChunk.clear()
+                                    if (emit.isNotEmpty()) {
+                                        val cleanEmit = stripMoodTag(emit)
+                                        if (cleanEmit.isNotEmpty()) {
+                                            mainHandler.post { onChunk(cleanEmit) }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                if (pendingChunk.isNotEmpty()) {
-                    val cleanEmit = stripMoodTag(pendingChunk.toString().trim())
-                    if (cleanEmit.isNotEmpty()) {
-                        mainHandler.post { onChunk(cleanEmit) }
+                    if (pendingChunk.isNotEmpty()) {
+                        val cleanEmit = stripMoodTag(pendingChunk.toString().trim())
+                        if (cleanEmit.isNotEmpty()) {
+                            mainHandler.post { onChunk(cleanEmit) }
+                        }
                     }
-                }
 
-                val rawText = fullReply.toString().trim()
-                val detectedMood = detectMood(rawText)
-                val cleanText = stripMoodTag(rawText).ifEmpty { "Haan bhai, sun rahi hoon!" }
+                    val rawText = fullReply.toString().trim()
+                    if (rawText.isNotEmpty()) {
+                        val detectedMood = detectMood(rawText)
+                        val cleanText = stripMoodTag(rawText).ifEmpty { "Haan bhai, sun rahi hoon!" }
+                        Log.d(TAG, "Streaming success with $model")
+                        saveHistoryTurn(userText, cleanText)
+                        mainHandler.post {
+                            onComplete(BrainReply(cleanText, detectedMood, false))
+                        }
+                        return@execute
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Streaming [$model] failed: ${e.message}")
+                }
+            }
 
-                saveHistoryTurn(userText, cleanText)
-                mainHandler.post {
-                    onComplete(BrainReply(cleanText, detectedMood, false))
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Streaming failed: ${e.message}")
-                val fallback = "Thoda network slow laga, ek baar phir bol na."
-                mainHandler.post {
-                    onChunk(fallback)
-                    onComplete(BrainReply(fallback, ChikuMood.CARING, false))
-                }
+            // Final non-streaming fallback across all models
+            val fallbackReply = processQuery(context, userText)
+            saveHistoryTurn(userText, fallbackReply)
+            mainHandler.post {
+                onChunk(fallbackReply)
+                onComplete(BrainReply(fallbackReply, ChikuMood.CARING, false))
             }
         }
     }
