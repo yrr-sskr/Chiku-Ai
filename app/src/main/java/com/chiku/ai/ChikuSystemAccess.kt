@@ -1,7 +1,13 @@
 package com.chiku.ai
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -9,20 +15,46 @@ object ChikuSystemAccess {
 
     fun grantAllSystemPermissions(context: Context): Boolean {
         val pkg = context.packageName
-        val cmds = listOf(
-            "pm grant $pkg android.permission.CAMERA",
-            "pm grant $pkg android.permission.RECORD_AUDIO",
-            "pm grant $pkg android.permission.READ_MEDIA_IMAGES",
-            "pm grant $pkg android.permission.READ_MEDIA_VIDEO",
-            "pm grant $pkg android.permission.READ_MEDIA_AUDIO",
-            "pm grant $pkg android.permission.READ_EXTERNAL_STORAGE",
-            "pm grant $pkg android.permission.WRITE_EXTERNAL_STORAGE",
-            "appops set $pkg MANAGE_EXTERNAL_STORAGE allow",
-            "appops set $pkg SYSTEM_ALERT_WINDOW allow",
-            "appops set $pkg PROJECT_MEDIA allow"
-        ).joinToString(" ; ")
+        val cmds = mutableListOf<String>()
 
-        return runSu(cmds)
+        // Sirf wahi permissions grant karo jo pehle se granted NAHI hain
+        val runtimePerms = listOf(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO,
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        )
+
+        for (perm in runtimePerms) {
+            if (ContextCompat.checkSelfPermission(context, perm) != PackageManager.PERMISSION_GRANTED) {
+                cmds.add("pm grant $pkg $perm")
+            }
+        }
+
+        // CRITICAL FIX: Agar MANAGE_EXTERNAL_STORAGE pehle se allow hai to dubara set mat karo
+        // warna Android running app ko "MANAGE_EXTERNAL_STORAGE changed" bolkar kill kar deta hai!
+        val hasAllFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+        if (!hasAllFiles) {
+            cmds.add("appops set $pkg MANAGE_EXTERNAL_STORAGE allow")
+        }
+
+        // Overlay permission agar pehle se nahi hai tabhi set karo
+        if (!Settings.canDrawOverlays(context)) {
+            cmds.add("appops set $pkg SYSTEM_ALERT_WINDOW allow")
+        }
+
+        if (cmds.isEmpty()) {
+            return true
+        }
+
+        return runSu(cmds.joinToString(" ; "))
     }
 
     // Screen dekhne ke liye (bina baar-baar MediaProjection popup ke)
