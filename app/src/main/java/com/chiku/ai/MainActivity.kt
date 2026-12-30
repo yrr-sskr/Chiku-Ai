@@ -1,150 +1,116 @@
-<?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="#0F1017"
-    android:fillViewport="true">
+package com.chiku.ai
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:padding="24dp">
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
 
-        <!-- App Header -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:layout_marginTop="12dp"
-            android:layout_marginBottom="32dp">
+class MainActivity : AppCompatActivity() {
 
-            <ImageView
-                android:layout_width="52dp"
-                android:layout_height="52dp"
-                android:src="@drawable/chiku_icon"
-                android:contentDescription="Chiku AI Logo" />
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        hideStatusBar()
+        setContentView(R.layout.activity_main)
 
-            <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical"
-                android:layout_marginStart="16dp">
+        checkAndPromptApiKey(forceShow = false)
 
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Chiku AI"
-                    android:textColor="#FFFFFF"
-                    android:textSize="24sp"
-                    android:textStyle="bold" />
+        findViewById<Button>(R.id.btnGrantPerms).setOnClickListener {
+            ChikuSystemAccess.grantAllSystemPermissions(this)
+            Toast.makeText(this, "Permissions Requested", Toast.LENGTH_SHORT).show()
+        }
 
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Live Companion"
-                    android:textColor="#8E92A4"
-                    android:textSize="13sp" />
-            </LinearLayout>
-        </LinearLayout>
+        findViewById<Button>(R.id.btnGrantOverlay).setOnClickListener {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+            } else {
+                Toast.makeText(this, "Overlay already enabled", Toast.LENGTH_SHORT).show()
+            }
+        }
 
-        <!-- Permissions Section -->
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="PERMISSIONS"
-            android:textColor="#8E92A4"
-            android:textSize="12sp"
-            android:letterSpacing="0.08"
-            android:layout_marginBottom="12dp" />
+        findViewById<Button>(R.id.btnGrantAccessibility).setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
 
-        <Button
-            android:id="@+id/btnGrantPerms"
-            android:layout_width="match_parent"
-            android:layout_height="58dp"
-            android:layout_marginBottom="10dp"
-            android:backgroundTint="#1D202E"
-            android:textColor="#FFFFFF"
-            android:text="Grant Mic, Contacts &amp; Call Log"
-            android:textAllCaps="false"
-            android:textSize="15sp"
-            android:gravity="center_vertical"
-            android:paddingStart="20dp"
-            android:paddingEnd="20dp" />
+        findViewById<Button>(R.id.btnStartAi).setOnClickListener {
+            val serviceIntent = Intent(this, ChikuOverlayService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+            Toast.makeText(this, "Chiku AI Started", Toast.LENGTH_SHORT).show()
+        }
 
-        <Button
-            android:id="@+id/btnGrantOverlay"
-            android:layout_width="match_parent"
-            android:layout_height="58dp"
-            android:layout_marginBottom="10dp"
-            android:backgroundTint="#1D202E"
-            android:textColor="#FFFFFF"
-            android:text="Enable Overlay Permission"
-            android:textAllCaps="false"
-            android:textSize="15sp"
-            android:gravity="center_vertical"
-            android:paddingStart="20dp"
-            android:paddingEnd="20dp" />
+        findViewById<Button>(R.id.btnStopAi).setOnClickListener {
+            stopService(Intent(this, ChikuOverlayService::class.java))
+            Toast.makeText(this, "Chiku AI Stopped", Toast.LENGTH_SHORT).show()
+        }
 
-        <Button
-            android:id="@+id/btnGrantAccessibility"
-            android:layout_width="match_parent"
-            android:layout_height="58dp"
-            android:layout_marginBottom="28dp"
-            android:backgroundTint="#1D202E"
-            android:textColor="#FFFFFF"
-            android:text="Enable Accessibility Service"
-            android:textAllCaps="false"
-            android:textSize="15sp"
-            android:gravity="center_vertical"
-            android:paddingStart="20dp"
-            android:paddingEnd="20dp" />
+        findViewById<Button>(R.id.btnUpdateKey).setOnClickListener {
+            checkAndPromptApiKey(forceShow = true)
+        }
+    }
 
-        <!-- Controls Section -->
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="CONTROLS"
-            android:textColor="#8E92A4"
-            android:textSize="12sp"
-            android:letterSpacing="0.08"
-            android:layout_marginBottom="12dp" />
+    private fun hideStatusBar() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { controller ->
+                controller.hide(WindowInsets.Type.statusBars())
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                WindowManager.LayoutParams.FLAG_FULLSCREEN
+            )
+        }
+    }
 
-        <Button
-            android:id="@+id/btnStartAi"
-            android:layout_width="match_parent"
-            android:layout_height="58dp"
-            android:layout_marginBottom="12dp"
-            android:backgroundTint="#0A84FF"
-            android:textColor="#FFFFFF"
-            android:text="Start Chiku AI"
-            android:textAllCaps="false"
-            android:textSize="16sp"
-            android:textStyle="bold" />
+    private fun checkAndPromptApiKey(forceShow: Boolean) {
+        val prefs = getSharedPreferences(ChikuBrain.PREFS_NAME, MODE_PRIVATE)
+        val savedKey = prefs.getString(ChikuBrain.KEY_GEMINI_API, "")?.trim().orEmpty()
 
-        <Button
-            android:id="@+id/btnStopAi"
-            android:layout_width="match_parent"
-            android:layout_height="58dp"
-            android:layout_marginBottom="16dp"
-            android:backgroundTint="#FF453A"
-            android:textColor="#FFFFFF"
-            android:text="Stop Chiku AI"
-            android:textAllCaps="false"
-            android:textSize="16sp"
-            android:textStyle="bold" />
+        if (savedKey.isEmpty() || forceShow) {
+            val input = EditText(this).apply {
+                hint = "Paste Gemini API Key"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                setText(savedKey)
+                setPadding(48, 36, 48, 36)
+            }
 
-        <Button
-            android:id="@+id/btnUpdateKey"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:backgroundTint="#25293A"
-            android:textColor="#A0A5B9"
-            android:text="Change Gemini API Key"
-            android:textAllCaps="false"
-            android:textSize="14sp" />
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("Gemini API Key")
+                .setMessage("Chiku AI chalane ke liye apni Gemini API key enter karein:")
+                .setView(input)
+                .setCancelable(savedKey.isNotEmpty())
+                .setPositiveButton("Save", null)
+                .create()
 
-    </LinearLayout>
-</ScrollView>
+            dialog.setOnShowListener {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                    val key = input.text.toString().trim()
+                    if (key.isNotEmpty()) {
+                        prefs.edit().putString(ChikuBrain.KEY_GEMINI_API, key).apply()
+                        ChikuOverlayService.instance?.refreshVoiceSettings()
+                        Toast.makeText(this, "API Key Saved!", Toast.LENGTH_SHORT).show()
+                        dialog.dismiss()
+                    } else {
+                        Toast.makeText(this, "Key khali nahi ho sakti", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+
+            dialog.show()
+        }
+    }
+}
