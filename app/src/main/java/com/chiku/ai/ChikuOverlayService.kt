@@ -222,11 +222,11 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         return START_STICKY
     }
 
-    // NAYA FEATURE: Chiku khud chal kar page scroll karegi aur target par click karegi!
+    // Thread-safe: Chiku khud chal kar page scroll karegi aur target par click karegi
     fun scrollAndClickTarget(targetName: String) {
         if (isServiceDestroyed || isExecutingAction) return
         isExecutingAction = true
-        pauseRoaming()
+        mainHandler.post { pauseRoaming() }
 
         serviceScope.launch(Dispatchers.IO) {
             try {
@@ -240,7 +240,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                 var found: Pair<Int, Int>? = acc?.findNodeCenter(targetName)
                 var attempts = 0
 
-                // Agar target screen par nahi hai to Chiku khud haath/slide animation se scroll karegi
                 while (found == null && attempts < 4 && !isServiceDestroyed) {
                     val startX = (w * 0.50f).toInt()
                     val startY = (h * 0.72f).toInt()
@@ -249,7 +248,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     moveAvatarSmoothly(startX - overlayW / 2, startY - overlayH / 2, 260L)
                     delay(280L)
 
-                    // Swipe animation + real screen scroll ek saath
                     moveAvatarSmoothly(startX - overlayW / 2, endY - overlayH / 2, 340L)
                     ChikuSystemAccess.swipeScreen(startX, startY, startX, endY, 340)
                     delay(550L)
@@ -260,7 +258,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
 
                 if (found != null && !isServiceDestroyed) {
                     val (tx, ty) = found
-                    // Target icon ke upar jaao
                     moveAvatarSmoothly(
                         (tx - overlayW / 2).coerceIn(0, (w - overlayW).coerceAtLeast(0)),
                         (ty - overlayH / 2).coerceIn(0, (h - overlayH).coerceAtLeast(0)),
@@ -268,7 +265,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     )
                     delay(350L)
 
-                    // Chiku tap animation (chhota bounce)
                     mainHandler.post {
                         avatarView.animate()
                             .scaleX(0.84f).scaleY(0.84f)
@@ -280,7 +276,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     }
                     delay(90L)
 
-                    // Real tap on screen
                     if (!ChikuSystemAccess.tapScreen(tx, ty)) {
                         acc?.performTap(tx.toFloat(), ty.toFloat())
                     }
@@ -503,10 +498,18 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    // Thread-safe: ValueAnimator.cancel() hamesha Main/UI thread par hi chalega
     private fun pauseRoaming() {
         mainHandler.removeCallbacks(nextRoamRunnable)
-        roamAnimator?.cancel()
-        roamAnimator = null
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            roamAnimator?.cancel()
+            roamAnimator = null
+        } else {
+            mainHandler.post {
+                roamAnimator?.cancel()
+                roamAnimator = null
+            }
+        }
     }
 
     private fun performNextRoamStep() {
@@ -1086,7 +1089,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    // "YouTube kholo" / "open WhatsApp" jaise voice commands se app/button ka naam nikalta hai
     private fun extractOpenTarget(text: String): String? {
         val prefixes = listOf("open ", "kholo ", "chalu karo ", "click ")
         val suffixes = listOf(" kholo", " open karo", " open", " par click karo", " click karo", " chalu karo")
