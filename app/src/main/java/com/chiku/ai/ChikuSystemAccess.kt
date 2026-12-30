@@ -31,18 +31,22 @@ object ChikuSystemAccess {
             }
         }
 
-        // MANAGE_EXTERNAL_STORAGE yahan se permanently hata diya gaya hai
-        // kyunki ise touch karte hi Android running app ko kill kar deta hai.
-
         if (!Settings.canDrawOverlays(context)) {
             cmds.add("appops set $pkg SYSTEM_ALERT_WINDOW allow")
         }
 
-        if (cmds.isEmpty()) {
-            return true
-        }
-
+        if (cmds.isEmpty()) return true
         return runSu(cmds.joinToString(" ; "))
+    }
+
+    // Real tap on screen (X, Y)
+    fun tapScreen(x: Int, y: Int): Boolean {
+        return runSu("input tap $x $y")
+    }
+
+    // Real swipe / scroll on screen
+    fun swipeScreen(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 350): Boolean {
+        return runSu("input swipe $x1 $y1 $x2 $y2 $durationMs")
     }
 
     fun captureScreenPng(): ByteArray? {
