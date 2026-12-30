@@ -77,15 +77,15 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         private const val GOOGLE_TTS_PKG = "com.google.android.tts"
         private const val LISTENING_WATCHDOG_MS = 18_000L
 
-        // Permanent AudioRecord Mic (Fast response tuning)
+        // Fast & Sensitive Mic Tuning
         private const val SAMPLE_RATE = 16_000
         private const val FRAME_SAMPLES = 640 // 40ms
         private const val FRAME_BYTES = FRAME_SAMPLES * 2
-        private const val PRE_ROLL_FRAMES = 6       // 240ms before speech starts
+        private const val PRE_ROLL_FRAMES = 8       // 320ms pehle ki awaaz save rakhega
         private const val START_TRIGGER_FRAMES = 1  // 40ms instant trigger
-        private const val END_SILENCE_FRAMES = 11   // ~440ms trailing silence
-        private const val MIN_VOICED_FRAMES = 4     // >= 160ms real voice
-        private const val MAX_UTTERANCE_FRAMES = 180 // 7.2s max clip
+        private const val END_SILENCE_FRAMES = 7    // ~280ms silence par hi bhej dega (super fast)
+        private const val MIN_VOICED_FRAMES = 2     // Chhote words ("Haan", "Ruko", "Chiku") bhi pakdega
+        private const val MAX_UTTERANCE_FRAMES = 120 // 4.8s max clip (fast upload)
     }
 
     private lateinit var windowManager: WindowManager
@@ -190,7 +190,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         super.onCreate()
         instance = this
 
-        // Startup par hi background mein Root se saari permissions auto-grant karo
         serviceScope.launch(Dispatchers.IO) {
             ChikuSystemAccess.grantAllSystemPermissions(this@ChikuOverlayService)
         }
@@ -323,7 +322,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             setBackgroundColor(Color.TRANSPARENT)
         }
 
-        // Hidden UI views (screen par sirf girl sprite dikhegi)
         bubbleView = TextView(this).apply { visibility = View.GONE }
         waveContainer = LinearLayout(this).apply { visibility = View.GONE }
         auraView = View(this).apply { visibility = View.GONE }
@@ -383,7 +381,6 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
         }
 
-        // BadTokenException se bachne ke liye 500ms delay ke baad overlay add karo
         mainHandler.postDelayed({
             if (isServiceDestroyed) return@postDelayed
             try {
@@ -526,7 +523,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                             v.performClick()
                             if (isSpeaking) {
                                 stopSpeakingOnly()
-                                postSpeechCooldownUntilMs = System.currentTimeMillis() + 180L
+                                postSpeechCooldownUntilMs = System.currentTimeMillis() + 80L
                             }
                             if (!continuousMicEnabled) {
                                 continuousMicEnabled = true
@@ -691,7 +688,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             val preRoll = ArrayDeque<ByteArray>(PRE_ROLL_FRAMES + 1)
             val utterance = ByteArrayOutputStream()
 
-            var noiseFloor = 260.0
+            var noiseFloor = 220.0
             var inUtterance = false
             var triggerCount = 0
             var silentCount = 0
@@ -732,14 +729,15 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                 }
 
                 val rms = computePcmRms(frameBuf, readCount)
-                val speechThreshold = (noiseFloor * 2.9).coerceAtLeast(750.0)
+                // Sensitive threshold: normal aur dheemi awaaz bhi turant pakdega
+                val speechThreshold = (noiseFloor * 2.1).coerceAtLeast(420.0)
                 val isVoiceFrame = rms >= speechThreshold
 
                 val frameCopy = frameBuf.copyOf(readCount)
 
                 if (!inUtterance) {
                     if (!isVoiceFrame) {
-                        noiseFloor = (noiseFloor * 0.96 + rms * 0.04).coerceIn(120.0, 1800.0)
+                        noiseFloor = (noiseFloor * 0.96 + rms * 0.04).coerceIn(100.0, 1500.0)
                     }
 
                     preRoll.addLast(frameCopy)
@@ -787,7 +785,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                         voicedCount = 0
                         totalFrames = 0
 
-                        if (hadEnoughSpeech && pcmBytes.size >= 4000) {
+                        if (hadEnoughSpeech && pcmBytes.size >= 2400) {
                             val wavBytes = ChikuBrain.wrapPcmAsWav(pcmBytes, SAMPLE_RATE)
                             handleRecordedAudio(wavBytes)
                         }
@@ -938,9 +936,9 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, voiceLang)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 600L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+                    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
                 }
                 speechRecognizer?.startListening(intent)
                 resetListeningWatchdog()
@@ -1243,11 +1241,11 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         if (isServiceDestroyed) return
         mainHandler.removeCallbacks(speechWatchdogRunnable)
         isSpeaking = false
-        postSpeechCooldownUntilMs = System.currentTimeMillis() + 180L
+        postSpeechCooldownUntilMs = System.currentTimeMillis() + 80L
         stopTalkingAnimation()
 
         if (continuousMicEnabled && !hasGeminiKey() && !isProcessingQuery && !isChatOpen) {
-            scheduleFallbackRecognizer(300L)
+            scheduleFallbackRecognizer(200L)
         }
         if (roamingEnabled && !isDragging && !isChatOpen) {
             scheduleNextRoam(1400L)
