@@ -36,6 +36,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.text.InputType
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -283,7 +284,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                         val x = (w * 0.50f).toInt()
                         val startY = (h * 0.72f).toInt()
                         val endY = (h * 0.30f).toInt()
-                        moveAvatarSmoothly(x - overlayH / 2, 220L)
+                        moveAvatarSmoothly(x - overlayW / 2, startY - overlayH / 2, 220L)
                         delay(240L)
                         moveAvatarSmoothly(x - overlayW / 2, endY - overlayH / 2, 280L)
                         ChikuSystemAccess.swipeScreen(x, startY, x, endY, 280)
@@ -1246,7 +1247,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     tts?.setPitch(1.22f)
                     tts?.setSpeechRate(1.10f)
                     avatarView.animate().rotationY(if (facingLeft) 160f else 20f).setDuration(180).withEndAction {
-                        avatarView.animate().rotationY(if (facingLeft) 160f else 0f).setDuration(180).start()
+                        avatarView.animate().rotationY(if (facingLeft) 180f else 0f).setDuration(180).start()
                     }.start()
                 }
                 ChikuMood.CARING -> {
