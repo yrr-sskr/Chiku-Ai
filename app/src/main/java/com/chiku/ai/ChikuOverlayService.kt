@@ -75,6 +75,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         var instance: ChikuOverlayService? = null
             private set
 
+        private const val TAG = "ChikuOverlay"
         private const val GOOGLE_TTS_PKG = "com.google.android.tts"
         private const val LISTENING_WATCHDOG_MS = 12_000L
         private const val PROACTIVE_IDLE_MS = 25_000L
@@ -435,7 +436,8 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                 triedDefaultTts = true
                 TextToSpeech(this, this)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "TTS init failed: ${e.message}")
             if (preferGoogleEngine) {
                 triedDefaultTts = true
                 try {
@@ -529,7 +531,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     mainHandler.removeCallbacks(this)
                     mainHandler.postDelayed(this, 150L)
                 } catch (e: Exception) {
-                    Log.e("ChikuOverlay", "Failed to add overlay: ${e.message}")
+                    Log.e(TAG, "Failed to add overlay: ${e.message}")
                     stopSelf()
                 }
             }
@@ -753,6 +755,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         if (isServiceDestroyed || !continuousMicEnabled) return
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            Log.e(TAG, "RECORD_AUDIO permission not granted")
             continuousMicEnabled = false
             return
         }
@@ -805,12 +808,14 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             }
             if (record.state != AudioRecord.STATE_INITIALIZED) {
                 record.release()
+                Log.e(TAG, "AudioRecord failed to initialize")
                 scheduleFallbackRecognizer(150L)
                 return
             }
 
             record.startRecording()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "AudioRecord start error: ${e.message}")
             try {
                 record?.release()
             } catch (_: Exception) {
@@ -963,7 +968,8 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         serviceScope.launch(Dispatchers.IO) {
             val transcript = try {
                 ChikuBrain.transcribeAudio(this@ChikuOverlayService, wavBytes)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.e(TAG, "transcribeAudio exception: ${e.message}")
                 null
             }
 
@@ -972,6 +978,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                 return@launch
             }
 
+            Log.d(TAG, "Heard: $transcript")
             handleUserPrompt(transcript)
         }
     }
@@ -1136,6 +1143,8 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
                     if (reply.actionTaken) {
                         speakOut(reply.text)
                         mainHandler.postDelayed({ moveToEmptySpotAndSit() }, 1000L)
+                    } else if (!isSpeaking && reply.text.isNotBlank()) {
+                        speakOut(reply.text)
                     }
                 }
             )
@@ -1205,8 +1214,15 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             .trim()
         if (clean.isEmpty() || isServiceDestroyed) return
 
-        val engine = tts ?: return
-        if (!ttsReady) return
+        val engine = tts
+        if (engine == null || !ttsReady) {
+            pendingLocalSpeechText = if (pendingLocalSpeechText.isNullOrBlank()) {
+                clean
+            } else {
+                "$pendingLocalSpeechText $clean"
+            }
+            return
+        }
 
         if (flushQueue) {
             speechGeneration.incrementAndGet()
@@ -1316,9 +1332,11 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
             val uid = "chiku_local_$gen"
             val result = engine.speak(speechText, TextToSpeech.QUEUE_FLUSH, null, uid)
             if (result == TextToSpeech.ERROR) {
+                Log.e(TAG, "TTS speak returned ERROR")
                 finishSpeakingAndResume()
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "TTS speak exception: ${e.message}")
             finishSpeakingAndResume()
         }
     }
@@ -1369,6 +1387,7 @@ class ChikuOverlayService : Service(), TextToSpeech.OnInitListener {
         } else if (!triedDefaultTts) {
             initLocalTts(preferGoogleEngine = false)
         } else {
+            Log.e(TAG, "TTS initialization failed completely")
             ttsReady = false
         }
     }
