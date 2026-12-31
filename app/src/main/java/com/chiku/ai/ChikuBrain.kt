@@ -42,7 +42,7 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
         const val KEY_VOICE_LANG = "voice_lang"
         private const val MAX_HISTORY_TURNS = 4
 
-        private val GEMINI_MODELS = listOf(
+        private val DEFAULT_MODELS = listOf(
             "gemini-2.5-flash",
             "gemini-2.0-flash",
             "gemini-1.5-flash",
@@ -52,14 +52,8 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
         @Volatile
         private var cachedWorkingModel: String? = null
 
-        private fun getOrderedModels(): List<String> {
-            val cached = cachedWorkingModel
-            return if (cached != null && GEMINI_MODELS.contains(cached)) {
-                listOf(cached) + GEMINI_MODELS.filter { it != cached }
-            } else {
-                GEMINI_MODELS
-            }
-        }
+        @Volatile
+        private var discoveredModels: List<String> = emptyList()
 
         private fun getActiveApiKey(context: Context, fallbackKey: String = ""): String {
             val saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -73,6 +67,72 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
             val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
             if (stream == null) return ""
             return BufferedReader(InputStreamReader(stream)).use { it.readText() }
+        }
+
+        private fun discoverAvailableModels(apiKey: String): List<String> {
+            return try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5000
+                    readTimeout = 8000
+                }
+                val code = conn.responseCode
+                val response = readStreamSafely(conn)
+                if (code !in 200..299) {
+                    Log.e(TAG, "discoverModels HTTP $code: $response")
+                    return emptyList()
+                }
+                val arr = JSONObject(response).optJSONArray("models") ?: return emptyList()
+                val found = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                    var canGenerate = false
+                    for (j in 0 until methods.length()) {
+                        if (methods.optString(j) == "generateContent") {
+                            canGenerate = true
+                            break
+                        }
+                    }
+                    if (!canGenerate) continue
+                    val rawName = obj.optString("name", "").removePrefix("models/").trim()
+                    if (rawName.contains("gemini", ignoreCase = true) &&
+                        !rawName.contains("embedding", ignoreCase = true) &&
+                        !rawName.contains("tts", ignoreCase = true)
+                    ) {
+                        found.add(rawName)
+                    }
+                }
+                // Prioritize fastest flash models first
+                val sorted = found.sortedWith(
+                    compareByDescending<String> { it.contains("flash", ignoreCase = true) }
+                        .thenByDescending { it.contains("lite", ignoreCase = true) }
+                        .thenByDescending { it }
+                )
+                Log.d(TAG, "Discovered models for key: $sorted")
+                if (sorted.isNotEmpty()) {
+                    discoveredModels = sorted
+                }
+                sorted
+            } catch (e: Exception) {
+                Log.e(TAG, "discoverModels error: ${e.message}")
+                emptyList()
+            }
+        }
+
+        private fun getOrderedModels(apiKey: String): List<String> {
+            val baseList = if (discoveredModels.isNotEmpty()) {
+                discoveredModels
+            } else {
+                discoverAvailableModels(apiKey).ifEmpty { DEFAULT_MODELS }
+            }
+            val cached = cachedWorkingModel
+            return if (cached != null && baseList.contains(cached)) {
+                listOf(cached) + baseList.filter { it != cached }
+            } else {
+                baseList
+            }
         }
 
         fun wrapPcmAsWav(pcmData: ByteArray, sampleRate: Int): ByteArray {
@@ -132,13 +192,13 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                 )
             )
 
-            for (model in getOrderedModels()) {
+            for (model in getOrderedModels(key)) {
                 try {
                     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key")
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
-                        connectTimeout = 4000
-                        readTimeout = 8000
+                        connectTimeout = 5000
+                        readTimeout = 10000
                         setRequestProperty("Content-Type", "application/json")
                         doOutput = true
                     }
@@ -146,7 +206,7 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                     val code = conn.responseCode
                     val response = readStreamSafely(conn)
                     if (code !in 200..299) {
-                        Log.e(TAG, "transcribeAudio [$model] HTTP $code")
+                        Log.e(TAG, "transcribeAudio [$model] HTTP $code: $response")
                         continue
                     }
                     cachedWorkingModel = model
@@ -154,6 +214,7 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                         ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
                         ?.optString("text")?.trim().orEmpty()
                     if (text.isNotEmpty()) {
+                        Log.d(TAG, "transcribeAudio success [$model]: $text")
                         return text
                     }
                 } catch (e: Exception) {
@@ -189,13 +250,13 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                 )
             }
 
-            for (model in getOrderedModels()) {
+            for (model in getOrderedModels(key)) {
                 try {
                     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key")
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
-                        connectTimeout = 4000
-                        readTimeout = 8000
+                        connectTimeout = 5000
+                        readTimeout = 10000
                         setRequestProperty("Content-Type", "application/json")
                         doOutput = true
                     }
@@ -340,7 +401,7 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
 
             val payload = buildGeminiPayload(userText)
 
-            for (model in getOrderedModels()) {
+            for (model in getOrderedModels(activeKey)) {
                 val fullReply = StringBuilder()
                 val pendingChunk = StringBuilder()
 
@@ -349,8 +410,8 @@ class ChikuBrain(private val context: Context, private val apiKey: String) {
                         "https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse&key=$activeKey"
                     val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
-                        connectTimeout = 4000
-                        readTimeout = 10000
+                        connectTimeout = 5000
+                        readTimeout = 12000
                         setRequestProperty("Content-Type", "application/json")
                         doOutput = true
                     }
